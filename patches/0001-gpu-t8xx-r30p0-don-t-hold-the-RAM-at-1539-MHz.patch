@@ -1,0 +1,31 @@
+From 8a3bb49d88ba851406ae15470da6809c701b90df Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 17:36:56 +0000
+Subject: [PATCH 1/4] gpu: t8xx: r30p0: don't hold the RAM at 1539 MHz
+
+Samsung limits the RAM (MIF) to 1539 MHz while the GPU runs at 650 MHz or
+more, so it loses 14 % of its clock in exactly the moments that need it. With
+0 the driver never asks for that limit (see gpu_pmqos.c).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01S27ZDSCvo7B7qQYnVFtXJo
+---
+ drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
+index f56be999..ebb9ed26 100755
+--- a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
++++ b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
+@@ -156,7 +156,7 @@ static gpu_attribute gpu_config_attributes[GPU_CONFIG_LIST_END] = {
+ 	{GPU_RUNTIME_PM_DELAY_TIME, 50},
+ 	{GPU_DVFS_POLLING_TIME, 30},
+ 	{GPU_PMQOS_INT_DISABLE, 1},
+-	{GPU_PMQOS_MIF_MAX_CLOCK, 1539000},
++	{GPU_PMQOS_MIF_MAX_CLOCK, 0},	/* 0: the GPU never holds the RAM back */
+ 	{GPU_PMQOS_MIF_MAX_CLOCK_BASE, 650},
+ 	{GPU_CL_DVFS_START_BASE, 702},
+ 	{GPU_DEBUG_LEVEL, DVFS_WARNING},
+-- 
+2.43.0
+

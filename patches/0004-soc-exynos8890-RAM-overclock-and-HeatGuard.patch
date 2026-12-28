@@ -1,0 +1,925 @@
+From 8c8ea35dfb99fd5e5aa87e641ba9e211826be48f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 17:39:01 +0000
+Subject: [PATCH 4/4] soc: exynos8890: RAM overclock and HeatGuard
+
+RAM: the top level can run at 1820, 1846 or 1872 MHz instead of 1794. The
+change happens after the boot, while the RAM runs at 1539 MHz, and covers the
+PLL, the controller's, PHY's and mode register timings, the bus ratio and the
+voltage. The level keeps its name 1794000, so every table that asks for it goes
+on working. The boot loader's table must match exactly, otherwise nothing is
+changed.
+
+HeatGuard: at 98 C the CPU clusters and the GPU lose one speed step at a time
+and get it back when they have cooled down. Samsung's steps move behind it,
+to 101 C and more. The 115 C stop of the hardware is not touched.
+
+Files: /sys/kernel/insomniac/{version,ram,heat,heat_limit}
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01S27ZDSCvo7B7qQYnVFtXJo
+---
+ drivers/devfreq/exynos/exynos8890_bus_mif.c   |  20 +
+ .../t8xx/r30p0/platform/exynos/gpu_dvfs_api.c |   9 +
+ drivers/soc/samsung/Makefile                  |   2 +
+ drivers/soc/samsung/insomniac8890.c           | 618 ++++++++++++++++++
+ drivers/soc/samsung/insomniac8890_rows.h      |  49 ++
+ .../soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c  |   7 +
+ .../samsung/pwrcal/S5E8890/S5E8890-drampara.c |  12 +
+ drivers/thermal/samsung/exynos_tmu.c          |  11 +
+ include/soc/samsung/insomniac8890.h           |  36 +
+ 9 files changed, 764 insertions(+)
+ create mode 100644 drivers/soc/samsung/insomniac8890.c
+ create mode 100644 drivers/soc/samsung/insomniac8890_rows.h
+ create mode 100644 include/soc/samsung/insomniac8890.h
+
+diff --git a/drivers/devfreq/exynos/exynos8890_bus_mif.c b/drivers/devfreq/exynos/exynos8890_bus_mif.c
+index 7a29a431..3d69b91d 100644
+--- a/drivers/devfreq/exynos/exynos8890_bus_mif.c
++++ b/drivers/devfreq/exynos/exynos8890_bus_mif.c
+@@ -25,6 +25,7 @@
+ 
+ #include <soc/samsung/exynos-devfreq.h>
+ #include <soc/samsung/bts.h>
++#include <soc/samsung/insomniac8890.h>
+ #include <linux/apm-exynos.h>
+ #include <soc/samsung/asv-exynos.h>
+ #include <linux/mcu_ipc.h>
+@@ -86,6 +87,23 @@ EXPORT_SYMBOL_GPL(is_dll_on);
+ 
+ static struct exynos_devfreq_data *mif_data;
+ 
++extern void insomniac_ram_clocks(struct insomniac_ram_hw *hw);
++extern void insomniac_ram_timings(struct insomniac_ram_hw *hw);
++
++int insomniac_ram_hw(struct insomniac_ram_hw *hw)
++{
++	hw->mif = mif_data;
++	insomniac_ram_clocks(hw);
++	insomniac_ram_timings(hw);
++
++	if (!hw->mif || !hw->mif->devfreq || !hw->table || !hw->pscdc ||
++	    !hw->smc || !hw->phy || !hw->dram)
++		return -EAGAIN;
++	hw->max_freq = &hw->mif->devfreq->max_freq;
++
++	return 0;
++}
++
+ static int exynos8890_devfreq_mif_cmu_dump(struct device *dev,
+ 					struct exynos_devfreq_data *data)
+ {
+@@ -134,6 +152,8 @@ static int exynos8890_devfreq_cl_dvfs_start(struct exynos_devfreq_data *data)
+ 	int ret = 0;
+ 
+ #ifdef CONFIG_EXYNOS_CL_DVFS_MIF
++	if (insomniac_ram_skips_cl_dvfs())
++		return 0;
+ 	ret = exynos_cl_dvfs_start(ID_MIF);
+ #endif
+ 
+diff --git a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_dvfs_api.c b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_dvfs_api.c
+index eb418a52..b86b1a84 100755
+--- a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_dvfs_api.c
++++ b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_dvfs_api.c
+@@ -29,6 +29,7 @@
+ #include <soc/samsung/pm_domains-cal.h>
+ #include <S5E8890/S5E8890-vclk.h>
+ #include <soc/samsung/asv-exynos.h>
++#include <soc/samsung/insomniac8890.h>
+ #endif
+ #else
+ #include <mach/apm-exynos.h>
+@@ -673,6 +674,14 @@ int gpu_dvfs_get_clock(int level)
+ 	return platform->table[level].clock;
+ }
+ 
++/* HeatGuard, insomniac8890.c */
++int insomniac_gpu_cur(void)
++{
++	struct exynos_context *platform = pkbdev ? pkbdev->platform_context : NULL;
++
++	return platform ? platform->cur_clock : 0;
++}
++
+ int gpu_dvfs_get_step(void)
+ {
+ 	struct kbase_device *kbdev = pkbdev;
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 8113f67a..6586ab2f 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -23,6 +23,8 @@ obj-$(CONFIG_EXYNOS_OTP)    += exynos_otp.o
+ 
+ obj-$(CONFIG_EXYNOS_HOTPLUG_GOVERNOR)	+= exynos-hotplug_governor.o
+ 
++obj-$(CONFIG_SOC_EXYNOS8890)	+= insomniac8890.o
++
+ # memory
+ obj-$(CONFIG_ARCH_EXYNOS)	+= memory/
+ obj-$(CONFIG_EXYNOS_MCINFO)	+= exynos-mcinfo.o
+diff --git a/drivers/soc/samsung/insomniac8890.c b/drivers/soc/samsung/insomniac8890.c
+new file mode 100644
+index 00000000..1ddaa73c
+--- /dev/null
++++ b/drivers/soc/samsung/insomniac8890.c
+@@ -0,0 +1,618 @@
++/*
++ * Insomniac patches for the Exynos 8890 (Galaxy S7 / S7 edge)
++ *
++ *  - RAM: the top level (1794 MHz) can run faster. The phone always boots with
++ *    the stock values, the change happens later, while the RAM runs at another
++ *    level. Its name stays 1794000 everywhere in the kernel.
++ *  - HeatGuard: at the limit (98 C) the CPU and the GPU lose one speed step at
++ *    a time, and get it back when they have cooled down. Samsung's own steps
++ *    (from 76 C on) become the second line above it. The 115 C stop of the
++ *    hardware is not touched.
++ *
++ * Files: /sys/kernel/insomniac/
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#include <linux/cpufreq.h>
++#include <linux/devfreq.h>
++#include <linux/err.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/kobject.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/pm_opp.h>
++#include <linux/pm_qos.h>
++#include <linux/rcupdate.h>
++#include <linux/regulator/consumer.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
++#include <soc/samsung/exynos-devfreq.h>
++#include <soc/samsung/insomniac8890.h>
++
++#include "pwrcal/pwrcal-clk.h"
++#include "pwrcal/pwrcal-vclk.h"
++#include "../../devfreq/governor.h"
++#include "../../thermal/samsung/exynos_thermal_common.h"
++
++#define INSOMNIAC_VERSION	"0.1"
++
++/* what the RAM does by itself after the boot, INSOMNIAC_RAM_DELAY 0: nothing */
++#ifndef INSOMNIAC_RAM_DELAY
++#define INSOMNIAC_RAM_DELAY	0		/* s */
++#endif
++#define INSOMNIAC_RAM_MHZ	1872
++#define INSOMNIAC_RAM_UV	875000
++
++static struct workqueue_struct *insomniac_wq;
++
++/************************************************************************
++ *				RAM					*
++ ************************************************************************/
++#define RAM_KHZ			1794000		/* the kernel's name of level 0 */
++#define RAM_MHZ			1794
++#define RAM_STEP		26		/* 3 steps of the PLL's multiplier */
++#define RAM_SAFE_KHZ		1539000		/* runs here during the change */
++#define RAM_PLL_M		207
++#define RAM_PLL_P		3
++#define RAM_SCI			936		/* MHz of the bus at level 0 */
++#define RAM_UV_MIN		800000
++#define RAM_UV_MAX		950000
++
++#define SMC_WORDS		26
++#define PHY_WORDS		5
++#define DRAM_WORDS		7
++#define PHY_MHZ_SHIFT		20
++
++/* 1794, 1820, 1846 and 1872 MHz */
++static const u32 ram_rows[][SMC_WORDS + PHY_WORDS + DRAM_WORDS] = {
++#include "insomniac8890_rows.h"
++};
++
++static struct insomniac_ram_hw ram_hw;
++static struct pwrcal_pll_rate_table *ram_pll;	/* NULL: not checked yet */
++static struct dev_pm_opp *ram_opp;
++static unsigned int ram_mhz = RAM_MHZ;
++static unsigned int ram_phy = RAM_MHZ;
++static unsigned long ram_stock_uV;
++static bool ram_on;
++static DEFINE_MUTEX(ram_lock);
++
++/*
++ * The power controller fine tunes the voltage of each level with a table for
++ * the stock speeds. It must not do that to an overclocked level 0.
++ */
++bool insomniac_ram_skips_cl_dvfs(void)
++{
++	return ram_on && ram_hw.mif->new_idx == 0;
++}
++
++/* does the kernel hold exactly the values that this file knows? */
++static int ram_check(void)
++{
++	struct pwrcal_pll *pll;
++	const u32 *row = ram_rows[0];
++	unsigned int i;
++	int ret;
++
++	if (ram_pll)
++		return 0;
++
++	ret = insomniac_ram_hw(&ram_hw);
++	if (ret)
++		return ret;
++
++	if (ram_hw.table->rate_table[0] != RAM_KHZ ||
++	    ram_hw.table->rate_table[1] != RAM_MHZ * 2000 ||
++	    ram_hw.pscdc[3] != RAM_SCI || ram_hw.pscdc[4] != RAM_MHZ / 2 ||
++	    ram_hw.mif->opp_list[0].freq != RAM_KHZ ||
++	    memcmp(ram_hw.smc, row, SMC_WORDS * 4) ||
++	    memcmp(ram_hw.phy, row + SMC_WORDS, PHY_WORDS * 4) ||
++	    memcmp(ram_hw.dram, row + SMC_WORDS + PHY_WORDS, DRAM_WORDS * 4)) {
++		pr_err("insomniac: unknown RAM table, RAM stays stock\n");
++		return -ENODEV;
++	}
++
++	rcu_read_lock();
++	ram_opp = dev_pm_opp_find_freq_exact(ram_hw.mif->dev, RAM_KHZ, true);
++	rcu_read_unlock();
++	if (IS_ERR(ram_opp))
++		return PTR_ERR(ram_opp);
++
++	pll = container_of(ram_hw.table->members[1], struct pwrcal_pll, clk);
++	for (i = 0; i < pll->rate_count; i++) {
++		if (pll->rate_table[i].rate == RAM_MHZ * 2000000ULL &&
++		    pll->rate_table[i].pdiv == RAM_PLL_P &&
++		    pll->rate_table[i].mdiv == RAM_PLL_M) {
++			ram_pll = &pll->rate_table[i];
++			return 0;
++		}
++	}
++
++	return -ENODEV;
++}
++
++/* the RAM must run at another level */
++static void ram_write(unsigned int mhz, unsigned long uV, unsigned int phy)
++{
++	unsigned int step = (mhz - RAM_MHZ) / RAM_STEP;
++	const u32 *row = ram_rows[step];
++
++	ram_pll->rate = mhz * 2000000ULL;
++	ram_pll->mdiv = RAM_PLL_M + 3 * step;
++	ram_hw.table->rate_table[1] = mhz * 2000;
++	ram_hw.pscdc[4] = mhz / 2;
++
++	memcpy(ram_hw.smc, row, SMC_WORDS * 4);
++	memcpy(ram_hw.phy, row + SMC_WORDS, PHY_WORDS * 4);
++	memcpy(ram_hw.dram, row + SMC_WORDS + PHY_WORDS, DRAM_WORDS * 4);
++	ram_hw.phy[0] = phy << PHY_MHZ_SHIFT |
++			(row[SMC_WORDS] & ((1 << PHY_MHZ_SHIFT) - 1));
++
++	ram_opp->u_volt = uV;
++	ram_hw.mif->opp_list[0].volt = uV;
++}
++
++/* RAM_MHZ with uV 0 brings everything back to stock */
++static int ram_set(unsigned int mhz, unsigned long uV, unsigned int phy)
++{
++	struct devfreq *df;
++	unsigned long max;
++	bool on = uV != 0;
++	int ret;
++
++	if (mhz < RAM_MHZ || (mhz - RAM_MHZ) % RAM_STEP ||
++	    (mhz - RAM_MHZ) / RAM_STEP >= ARRAY_SIZE(ram_rows))
++		return -EINVAL;
++	if (on && (uV < RAM_UV_MIN || uV > RAM_UV_MAX || uV % 6250))
++		return -EINVAL;
++	if (phy < RAM_MHZ || phy > mhz)
++		return -EINVAL;
++
++	mutex_lock(&ram_lock);
++	ret = ram_check();
++	if (ret || (!on && !ram_on))
++		goto out;
++
++	df = ram_hw.mif->devfreq;
++	mutex_lock(&df->lock);
++	max = *ram_hw.max_freq;
++	*ram_hw.max_freq = RAM_SAFE_KHZ;
++	ret = update_devfreq(df);
++	if (!ret && ram_hw.mif->old_idx <= 0)
++		ret = -EBUSY;
++	if (!ret) {
++		if (!ram_on)
++			ram_stock_uV = ram_opp->u_volt;
++		ram_write(mhz, on ? uV : ram_stock_uV, phy);
++		ram_mhz = mhz;
++		ram_phy = phy;
++		ram_on = on;
++	}
++	*ram_hw.max_freq = max;
++	update_devfreq(df);
++	mutex_unlock(&df->lock);
++out:
++	mutex_unlock(&ram_lock);
++	pr_info("insomniac: RAM %u MHz %lu uV PHY %u: %d\n", mhz, uV, phy, ret);
++
++	return ret;
++}
++
++static ssize_t ram_show(struct kobject *kobj, struct kobj_attribute *attr,
++				char *buf)
++{
++	unsigned int pll;
++	ssize_t len;
++	int ret;
++
++	mutex_lock(&ram_lock);
++	ret = ram_check();
++	if (ret) {
++		mutex_unlock(&ram_lock);
++		return ret;
++	}
++
++	/* the level can't change while its values are read */
++	mutex_lock(&ram_hw.mif->devfreq->lock);
++	pll = (unsigned int)pwrcal_pll_get_rate(ram_hw.table->members[1]);
++	len = scnprintf(buf, PAGE_SIZE,
++		"top level: %u MHz %lu uV PHY %u%s\n"
++		"now: level %d, PLL %u MHz, %d uV\n",
++		ram_mhz, ram_opp->u_volt, ram_phy, ram_on ? "" : " (stock)",
++		ram_hw.mif->old_idx, pll / 2000000,
++		regulator_get_voltage(ram_hw.mif->vdd));
++	mutex_unlock(&ram_hw.mif->devfreq->lock);
++	mutex_unlock(&ram_lock);
++
++	return len;
++}
++
++/* "<MHz> <uV> [<PHY MHz>]", or "stock" */
++static ssize_t ram_store(struct kobject *kobj, struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	unsigned int mhz, uV, phy = RAM_MHZ;
++	int ret;
++
++	if (sysfs_streq(buf, "stock"))
++		ret = ram_set(RAM_MHZ, 0, RAM_MHZ);
++	else if (sscanf(buf, "%u %u %u", &mhz, &uV, &phy) >= 2 && uV)
++		ret = ram_set(mhz, uV, phy);
++	else
++		ret = -EINVAL;
++
++	return ret ? ret : count;
++}
++
++#if INSOMNIAC_RAM_DELAY
++static void ram_work_fn(struct work_struct *work)
++{
++	ram_set(INSOMNIAC_RAM_MHZ, INSOMNIAC_RAM_UV, RAM_MHZ);
++}
++static struct delayed_work ram_work;
++#endif
++
++/************************************************************************
++ *				HeatGuard				*
++ ************************************************************************/
++#define HEAT_LIMIT		98		/* C */
++#define HEAT_LIMIT_MIN		60
++#define HEAT_LIMIT_MAX		100		/* Samsung's steps start at 101 */
++#define HEAT_RELEASE		3		/* C below the limit */
++#define HEAT_HISTORY		8
++#define HEAT_AHEAD		150		/* ms to look ahead */
++
++enum { HEAT_BIG, HEAT_LITTLE, HEAT_GPU, HEAT_UNITS };
++
++struct heat_unit {
++	const char *name;
++	int cpu;				/* first CPU, -1: GPU */
++	int qos_class;
++	unsigned int floor;			/* never slower than this */
++	int temp;				/* C */
++	int max_temp;
++	unsigned int cap;			/* kHz, GPU: MHz, 0: no limit */
++	unsigned int recent[HEAT_HISTORY];	/* speeds, temperatures and */
++	int before[HEAT_HISTORY];		/* times of the last checks */
++	ktime_t when[HEAT_HISTORY];
++	unsigned int steps;			/* steps taken down so far */
++	ktime_t changed;
++};
++
++/* in the order of get_exynos_thermal_curr_temp() */
++static struct heat_unit heat_units[HEAT_UNITS] = {
++	{ "big",    4,  PM_QOS_CLUSTER1_FREQ_MAX, 1040000 },
++	{ "little", 0,  PM_QOS_CLUSTER0_FREQ_MAX, 1066000 },
++	{ "gpu",    -1, 0,			  338 },
++};
++
++static struct pm_qos_request heat_qos[HEAT_GPU];
++static int heat_limit = HEAT_LIMIT;
++static unsigned int heat_tick;
++static bool heat_ready;
++static bool heat_gpu_tripped;
++static struct delayed_work heat_work;
++
++extern void get_exynos_thermal_curr_temp(int *temp, int size);
++extern int gpu_dvfs_clock_lock(int command, int type, int clock);
++extern int gpu_dvfs_get_clock(int level);
++extern int gpu_dvfs_get_step(void);
++
++/* gpu_dvfs_handler.h and mali_kbase_platform.h */
++#define GPU_MAX_LOCK		0
++#define GPU_MAX_UNLOCK		2
++#define GPU_TMU_LOCK		0
++#define GPU_BOOST_LOCK		3		/* only used for minimum locks */
++
++/*
++ * Samsung's steps in the second line. A step still waits for the interrupt of
++ * a sensor, and those come at 101, 106 and 115 C.
++ */
++static void heat_second_line(struct thermal_sensor_conf *conf)
++{
++	int *trip = conf->trip_data.trip_val;
++	int i, temp = conf->d_type == CLUSTER1 ? 106 : 101;
++
++	if (conf->d_type == ISP)
++		return;
++
++	for (i = 1; i < conf->trip_data.trip_count - 1; i++) {
++		/* the GPU's last two steps are 419 and 112 MHz */
++		if (conf->d_type == GPU && i >= 5)
++			temp = i == 5 ? 106 : 110;
++		trip[i] = max(trip[i], temp);
++	}
++
++	if (conf->hotplug_enable) {
++		conf->hotplug_out_threshold = max(conf->hotplug_out_threshold, 106);
++		conf->hotplug_in_threshold = max(conf->hotplug_in_threshold, 101);
++	}
++}
++
++/* next speed below (dir < 0) or above (dir > 0), 0 if there is none */
++static unsigned int heat_next(struct heat_unit *u, unsigned int from, int dir)
++{
++	struct cpufreq_frequency_table *pos;
++	unsigned int best = 0, speed;
++	int i;
++
++	if (u->cpu < 0) {
++		for (i = 0; i < gpu_dvfs_get_step(); i++) {
++			speed = gpu_dvfs_get_clock(i);
++			if (dir < 0 && speed < from)
++				best = max(best, speed);
++			if (dir > 0 && speed > from)
++				best = best ? min(best, speed) : speed;
++		}
++		return best;
++	}
++
++	pos = cpufreq_frequency_get_table(u->cpu);
++	if (!pos)
++		return 0;
++	for (; pos->frequency != CPUFREQ_TABLE_END; pos++) {
++		speed = pos->frequency;
++		if (speed == CPUFREQ_ENTRY_INVALID)
++			continue;
++		if (dir < 0 && speed < from)
++			best = max(best, speed);
++		if (dir > 0 && speed > from)
++			best = best ? min(best, speed) : speed;
++	}
++
++	return best;
++}
++
++static void heat_apply(struct heat_unit *u, unsigned int cap)
++{
++	if (u->cpu >= 0) {
++		pm_qos_update_request(&heat_qos[u - heat_units],
++					cap ? cap : INT_MAX);
++	} else if (!cap || gpu_dvfs_clock_lock(GPU_MAX_LOCK, GPU_BOOST_LOCK, cap)) {
++		/* refused: faster than the user's own limit */
++		gpu_dvfs_clock_lock(GPU_MAX_UNLOCK, GPU_BOOST_LOCK, 0);
++		cap = 0;
++	}
++
++	u->cap = cap;
++	u->changed = ktime_get();
++}
++
++static void heat_step(struct heat_unit *u, int dir, int steps)
++{
++	unsigned int from = u->cap, next;
++	int i;
++
++	/* the first step down starts at the speed that made the heat */
++	if (!from) {
++		for (i = 0; i < HEAT_HISTORY; i++)
++			from = max(from, u->recent[i]);
++	}
++	if (dir < 0 && from <= u->floor)
++		return;
++
++	for (i = 0; i < steps; i++) {
++		next = heat_next(u, from, dir);
++		if (dir < 0 && next < u->floor)
++			break;
++		from = next;
++		if (!next)
++			break;
++	}
++	/* back at the top speed: no limit any more */
++	if (dir > 0 && from && !heat_next(u, from, 1))
++		from = 0;
++
++	if (from == u->cap)
++		return;
++	if (dir < 0)
++		u->steps++;
++	heat_apply(u, from);
++}
++
++/*
++ * The temperature that is coming: goes on rising as it did over the last
++ * 80 ms or more. The big cores can gain 20 C in a fraction of a second, so
++ * acting on the present temperature alone shoots past the limit.
++ */
++static int heat_ahead(struct heat_unit *u, int temp, ktime_t now)
++{
++	int i, slot, ms;
++
++	for (i = 1; i < HEAT_HISTORY; i++) {
++		slot = (heat_tick - i) % HEAT_HISTORY;
++		ms = (int)min_t(s64, ktime_to_ms(ktime_sub(now, u->when[slot])),
++				10000);
++		if (ms < 80)
++			continue;
++		if (ms > 2000 || temp <= u->before[slot])
++			break;
++		return temp + min(20, (temp - u->before[slot]) * HEAT_AHEAD / ms);
++	}
++
++	return temp;
++}
++
++static void heat_check(struct heat_unit *u, int temp)
++{
++	int ahead, limit = ACCESS_ONCE(heat_limit);
++	unsigned int slot = heat_tick % HEAT_HISTORY;
++	ktime_t now = ktime_get();
++	s64 since;
++
++	u->temp = temp;
++	u->max_temp = max(u->max_temp, temp);
++
++	/* only near the limit: a short peak far below it is nobody's business */
++	ahead = temp >= limit - 12 ? heat_ahead(u, temp, now) : temp;
++	u->before[slot] = temp;
++	u->when[slot] = now;
++	u->recent[slot] = u->cpu >= 0 ? cpufreq_quick_get(u->cpu) :
++					insomniac_gpu_cur();
++
++	since = ktime_to_ms(ktime_sub(now, u->changed));
++
++	/* one step for every 3 C that it is, or will be, too hot */
++	if (ahead >= limit && (since >= 80 || temp >= limit + 2))
++		heat_step(u, -1, min(4, 1 + (ahead - limit) / 3));
++	else if (u->cap && ahead <= limit - HEAT_RELEASE && since >= 500)
++		heat_step(u, 1, 1);
++}
++
++static void heat_start(void)
++{
++	int i;
++
++	for (i = 0; i < HEAT_GPU; i++)
++		pm_qos_add_request(&heat_qos[i], heat_units[i].qos_class, INT_MAX);
++	insomniac_each_sensor(heat_second_line);
++	heat_ready = true;
++	pr_info("insomniac: HeatGuard at %d C\n", heat_limit);
++}
++
++static void heat_work_fn(struct work_struct *work)
++{
++	int temps[HEAT_UNITS] = { 0 };
++	int i, delay, hot = 0;
++
++	if (!heat_ready)
++		heat_start();
++
++	heat_tick++;
++	get_exynos_thermal_curr_temp(temps, HEAT_UNITS);
++	for (i = 0; i < HEAT_UNITS; i++) {
++		heat_check(&heat_units[i], temps[i]);
++		hot = max(hot, temps[i] + HEAT_LIMIT - heat_limit);
++	}
++
++	/*
++	 * After one of Samsung's steps the GPU keeps a limit, even when it is
++	 * cold again. Take it away.
++	 */
++	if (temps[HEAT_GPU] >= 101) {
++		heat_gpu_tripped = true;
++	} else if (heat_gpu_tripped && temps[HEAT_GPU] <= 95) {
++		heat_gpu_tripped = false;
++		gpu_dvfs_clock_lock(GPU_MAX_UNLOCK, GPU_TMU_LOCK, 0);
++	}
++
++	if (hot >= 80)
++		delay = 20;
++	else if (hot >= 60)
++		delay = 40;
++	else if (hot >= 50)
++		delay = 200;
++	else
++		delay = 1000;
++
++	queue_delayed_work(insomniac_wq, &heat_work, msecs_to_jiffies(delay));
++}
++
++static ssize_t heat_show(struct kobject *kobj, struct kobj_attribute *attr,
++				char *buf)
++{
++	ssize_t len = 0;
++	int i;
++
++	for (i = 0; i < HEAT_UNITS; i++) {
++		struct heat_unit *u = &heat_units[i];
++
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++			"%s: now %d C, highest %d C, speed %u, HeatGuard limit %u, steps down %u\n",
++			u->name, u->temp, u->max_temp,
++			u->recent[heat_tick % HEAT_HISTORY], u->cap, u->steps);
++	}
++
++	return len;
++}
++
++/* writing anything starts a new measurement */
++static ssize_t heat_store(struct kobject *kobj, struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	int i;
++
++	for (i = 0; i < HEAT_UNITS; i++) {
++		heat_units[i].max_temp = 0;
++		heat_units[i].steps = 0;
++	}
++
++	return count;
++}
++
++static ssize_t heat_limit_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", heat_limit);
++}
++
++static ssize_t heat_limit_store(struct kobject *kobj,
++		struct kobj_attribute *attr, const char *buf, size_t count)
++{
++	int val, ret;
++
++	ret = kstrtoint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val < HEAT_LIMIT_MIN || val > HEAT_LIMIT_MAX)
++		return -EINVAL;
++
++	heat_limit = val;
++
++	return count;
++}
++
++/************************************************************************/
++
++static ssize_t version_show(struct kobject *kobj, struct kobj_attribute *attr,
++				char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "Insomniac 8890 " INSOMNIAC_VERSION "\n");
++}
++
++static struct kobj_attribute version_attr = __ATTR_RO(version);
++static struct kobj_attribute ram_attr = __ATTR(ram, 0644, ram_show, ram_store);
++static struct kobj_attribute heat_attr = __ATTR(heat, 0644, heat_show, heat_store);
++static struct kobj_attribute heat_limit_attr =
++	__ATTR(heat_limit, 0644, heat_limit_show, heat_limit_store);
++
++static struct attribute *insomniac_attrs[] = {
++	&version_attr.attr,
++	&ram_attr.attr,
++	&heat_attr.attr,
++	&heat_limit_attr.attr,
++	NULL,
++};
++
++static struct attribute_group insomniac_group = {
++	.attrs = insomniac_attrs,
++};
++
++static int __init insomniac_start(void)
++{
++	struct kobject *kobj = kobject_create_and_add("insomniac", kernel_kobj);
++
++	if (!kobj || sysfs_create_group(kobj, &insomniac_group))
++		pr_err("insomniac: no control files\n");
++
++	insomniac_wq = alloc_workqueue("insomniac",
++				WQ_UNBOUND | WQ_HIGHPRI | WQ_FREEZABLE, 2);
++	if (!insomniac_wq)
++		return -ENOMEM;
++
++	/* the sensors, the GPU and the cpufreq driver are ready by then */
++	INIT_DELAYED_WORK(&heat_work, heat_work_fn);
++	queue_delayed_work(insomniac_wq, &heat_work, 10 * HZ);
++#if INSOMNIAC_RAM_DELAY
++	INIT_DELAYED_WORK(&ram_work, ram_work_fn);
++	queue_delayed_work(insomniac_wq, &ram_work, INSOMNIAC_RAM_DELAY * HZ);
++#endif
++
++	return 0;
++}
++late_initcall(insomniac_start);
+diff --git a/drivers/soc/samsung/insomniac8890_rows.h b/drivers/soc/samsung/insomniac8890_rows.h
+new file mode 100644
+index 00000000..4f2d3b61
+--- /dev/null
++++ b/drivers/soc/samsung/insomniac8890_rows.h
+@@ -0,0 +1,49 @@
++/* made by ramrows.py: 26 controller, 5 PHY and 7 mode register words per speed */
++	{	/* 1794 MHz */
++		0x00081311, 0x11073926, 0x09000024, 0x00000100,
++		0x11090900, 0x001b0e05, 0x00070004, 0x00080004,
++		0x00001c04, 0x0d16221d, 0x3c281512, 0x0000120b,
++		0x0087010e, 0x0087010e, 0x000c1009, 0x07020907,
++		0x00000707, 0x00000116, 0x000008c2, 0x0003f7a0,
++		0x0001081a, 0x00001a07, 0x00000303, 0x2f220ee1,
++		0x222f1622, 0x00000014, 0x70291a00, 0x80100000,
++		0x4001a070, 0x6db3ffff, 0x00243f3f, 0x0000006e,
++		0x00000036, 0x000000f1, 0x04040404, 0x5d5d5d5d,
++		0x17171717, 0x26262626,
++	},
++	{	/* 1820 MHz */
++		0x00081411, 0x11073a27, 0x0a000025, 0x00000100,
++		0x110a0a00, 0x001b0e05, 0x00070004, 0x00080004,
++		0x00001c04, 0x0e17231e, 0x3d281513, 0x0000130b,
++		0x00890111, 0x00890111, 0x000c1009, 0x07020907,
++		0x00000707, 0x0000011a, 0x000008e2, 0x0003f7a0,
++		0x0001081a, 0x00001a07, 0x00000303, 0x2f230ee4,
++		0x232f1723, 0x00000014, 0x70291a00, 0x80100000,
++		0x4001a070, 0x6db3ffff, 0x00243f3f, 0x0000006e,
++		0x00000036, 0x000000f1, 0x04040404, 0x5d5d5d5d,
++		0x17171717, 0x26262626,
++	},
++	{	/* 1846 MHz */
++		0x00081411, 0x11073b27, 0x0a000025, 0x00000100,
++		0x110a0a00, 0x001b0e05, 0x00070004, 0x00080004,
++		0x00001c04, 0x0e17231e, 0x3e291613, 0x0000130b,
++		0x008b0115, 0x008b0115, 0x000c1009, 0x07020907,
++		0x00000707, 0x0000011e, 0x00000904, 0x0003f7a0,
++		0x0001081a, 0x00001a07, 0x00000303, 0x2f230ee7,
++		0x232f1723, 0x00000014, 0x70291a00, 0x80100000,
++		0x4001a070, 0x6db3ffff, 0x00243f3f, 0x0000006e,
++		0x00000036, 0x000000f1, 0x04040404, 0x5d5d5d5d,
++		0x17171717, 0x26262626,
++	},
++	{	/* 1872 MHz */
++		0x00081411, 0x11083b28, 0x0a000026, 0x00000100,
++		0x110a0a00, 0x001b0f05, 0x00070004, 0x00080004,
++		0x00001c04, 0x0e17241f, 0x3f2a1613, 0x0000130c,
++		0x008d0119, 0x008d0119, 0x000c1009, 0x08020a08,
++		0x00000808, 0x00000122, 0x00000924, 0x0003f7a0,
++		0x0001081a, 0x00001a07, 0x00000303, 0x2f240fea,
++		0x242f1724, 0x00000014, 0x70291a00, 0x80100000,
++		0x4001a070, 0x6db3ffff, 0x00243f3f, 0x0000006e,
++		0x00000036, 0x000000f1, 0x04040404, 0x5d5d5d5d,
++		0x17171717, 0x26262626,
++	},
+diff --git a/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c
+index 9de43905..d42645ee 100755
+--- a/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c
++++ b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c
+@@ -11,6 +11,7 @@
+ 
+ #ifdef PWRCAL_TARGET_LINUX
+ #include <soc/samsung/ect_parser.h>
++#include <soc/samsung/insomniac8890.h>
+ #else
+ #include <mach/ect_parser.h>
+ #endif
+@@ -1434,6 +1435,12 @@ void dfs_set_pscdc_information(void)
+ 	}
+ }
+ 
++void insomniac_ram_clocks(struct insomniac_ram_hw *hw)
++{
++	hw->table = vclk_dvfs_mif.table;
++	hw->pscdc = (u32 *)rate_table_aclk_ccore_800;
++}
++
+ void dfs_init(void)
+ {
+ 	dfs_set_clk_information(&vclk_dvfs_big);
+diff --git a/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-drampara.c b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-drampara.c
+index f6a7f5b3..29cbf44c 100755
+--- a/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-drampara.c
++++ b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-drampara.c
+@@ -7,6 +7,7 @@
+ 
+ #ifdef PWRCAL_TARGET_LINUX
+ #include <soc/samsung/ect_parser.h>
++#include <soc/samsung/insomniac8890.h>
+ #else
+ #include <mach/ect_parser.h>
+ #endif
+@@ -1682,3 +1683,14 @@ struct cal_dram_ops cal_dram_ops = {
+ 	.get_dram_tdqsck = pwrcal_get_dram_tdqsck,
+ 	.get_dram_tdqs2dq = pwrcal_get_dram_tdqs2dq,
+ };
++
++void insomniac_ram_timings(struct insomniac_ram_hw *hw)
++{
++	BUILD_BUG_ON(sizeof(struct smc_dfs_table) != 26 * sizeof(u32));
++	BUILD_BUG_ON(sizeof(struct phy_dfs_table) != 5 * sizeof(u32));
++	BUILD_BUG_ON(sizeof(struct dram_dfs_table) != 7 * sizeof(u32));
++
++	hw->smc = (u32 *)g_smc_dfs_table;
++	hw->phy = (u32 *)g_phy_dfs_table;
++	hw->dram = (u32 *)g_dram_dfs_table;
++}
+diff --git a/drivers/thermal/samsung/exynos_tmu.c b/drivers/thermal/samsung/exynos_tmu.c
+index 7e12efd3..87b55f6a 100644
+--- a/drivers/thermal/samsung/exynos_tmu.c
++++ b/drivers/thermal/samsung/exynos_tmu.c
+@@ -39,6 +39,7 @@
+ 
+ #include <soc/samsung/exynos-pm.h>
+ #include <soc/samsung/cpufreq.h>
++#include <soc/samsung/insomniac8890.h>
+ 
+ #if defined(CONFIG_ECT)
+ #include <soc/samsung/ect_parser.h>
+@@ -903,6 +904,16 @@ exynos_thermal_sensor_temp(struct device *dev,
+ 
+ static DEVICE_ATTR(temp, S_IRUSR | S_IRGRP, exynos_thermal_sensor_temp, NULL);
+ 
++/* HeatGuard, insomniac8890.c */
++void insomniac_each_sensor(void (*fn)(struct thermal_sensor_conf *conf))
++{
++	struct exynos_tmu_data *devnode;
++
++	list_for_each_entry(devnode, &dtm_dev_list, node)
++		if (devnode->reg_conf && devnode->reg_conf->driver_data == devnode)
++			fn(devnode->reg_conf);
++}
++
+ #ifdef CONFIG_SEC_BSP
+ void get_exynos_thermal_curr_temp(int *temp, int size)
+ {
+diff --git a/include/soc/samsung/insomniac8890.h b/include/soc/samsung/insomniac8890.h
+new file mode 100644
+index 00000000..1b68118b
+--- /dev/null
++++ b/include/soc/samsung/insomniac8890.h
+@@ -0,0 +1,36 @@
++/*
++ * Insomniac patches for the Exynos 8890: RAM overclock, GPU steps, HeatGuard
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++#ifndef __SOC_SAMSUNG_INSOMNIAC8890_H
++#define __SOC_SAMSUNG_INSOMNIAC8890_H
++
++#include <linux/types.h>
++
++struct dfs_table;
++struct exynos_devfreq_data;
++struct thermal_sensor_conf;
++
++/* What the RAM overclock changes: all of it belongs to level 0 (1794 MHz) */
++struct insomniac_ram_hw {
++	struct exynos_devfreq_data *mif;	/* exynos8890_bus_mif.c */
++	unsigned long *max_freq;		/* mif->devfreq->max_freq */
++	struct dfs_table *table;		/* S5E8890-dfs.c, vclk_dvfs_mif */
++	u32 *pscdc;				/* rate, mux, div, sci_ratio, smc_ratio */
++	u32 *smc;				/* S5E8890-drampara.c, 26 words */
++	u32 *phy;				/* 5 words */
++	u32 *dram;				/* 7 words */
++};
++
++/* the kernel's side: 0 if every pointer is there */
++extern int insomniac_ram_hw(struct insomniac_ram_hw *hw);
++extern int insomniac_gpu_cur(void);
++extern void insomniac_each_sensor(void (*fn)(struct thermal_sensor_conf *conf));
++
++/* insomniac8890.c */
++extern bool insomniac_ram_skips_cl_dvfs(void);
++
++#endif
+-- 
+2.43.0
+

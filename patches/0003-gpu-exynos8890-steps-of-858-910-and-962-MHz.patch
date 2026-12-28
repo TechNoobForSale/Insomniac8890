@@ -1,0 +1,318 @@
+From 51344d7fd2622e42addc8ccc7a027cf5b7d1c5ef Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 17:38:03 +0000
+Subject: [PATCH 3/4] gpu: exynos8890: steps of 858, 910 and 962 MHz
+
+- S5E8890-insomniac.c puts the clocks into three rows of the ECT's table that
+  the GPU driver never uses. Same PLL and dividers as 806 MHz.
+- The rows 754 and 728 of the driver's table are gone: the ECT has no clocks and
+  no memory voltage for them.
+- Voltages: 800, 850 and 900 mV. They are a starting point, volt_table changes
+  them.
+- The boot speed stays 650 MHz. The new steps are only the highest value that
+  max_clock accepts.
+- The power controller (CL-DVFS) knows the GPU's levels by number and has no
+  voltages for the new ones: correct the number, and leave it off up there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01S27ZDSCvo7B7qQYnVFtXJo
+---
+ .../r30p0/platform/exynos/gpu_exynos8890.c    |  13 +-
+ drivers/mailbox/samsung/apm-exynos.c          |  22 +++
+ drivers/soc/samsung/pwrcal/Makefile           |   2 +-
+ .../soc/samsung/pwrcal/S5E8890/S5E8890-asv.c  |   3 +
+ .../pwrcal/S5E8890/S5E8890-insomniac.c        | 126 ++++++++++++++++++
+ include/soc/samsung/insomniac8890-gpu.h       |  16 +++
+ 6 files changed, 178 insertions(+), 4 deletions(-)
+ create mode 100644 drivers/soc/samsung/pwrcal/S5E8890/S5E8890-insomniac.c
+ create mode 100644 include/soc/samsung/insomniac8890-gpu.h
+
+diff --git a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
+index ebb9ed26..08075ada 100755
+--- a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
++++ b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
+@@ -37,6 +37,7 @@
+ #include <soc/samsung/exynos-pmu.h>
+ #endif
+ #include <linux/apm-exynos.h>
++#include <soc/samsung/insomniac8890-gpu.h>
+ #ifdef CONFIG_EXYNOS8890_BTS_OPTIMIZATION
+ #include <soc/samsung/bts.h>
+ #endif
+@@ -78,9 +79,11 @@ void __iomem *g3d1_outstanding_regs;
+ 
+ /*  clk,vol,abb,min,max,down stay, pm_qos mem, pm_qos int, pm_qos cpu_kfc_min, pm_qos cpu_egl_max */
+ static gpu_dvfs_info gpu_dvfs_table_default[] = {
++	/* clocks: S5E8890-insomniac.c. The last value is the GPU memory's voltage */
++	{962, 900000, 0, 98, 100, 1, 0, 1794000, 413000, 1586000, CPU_MAX, 925000},
++	{910, 850000, 0, 98, 100, 1, 0, 1794000, 413000, 1586000, CPU_MAX, 887500},
++	{858, 800000, 0, 98, 100, 1, 0, 1794000, 413000, 1586000, CPU_MAX, 862500},
+ 	{806, 850000, 0, 98, 100, 1, 0, 1794000, 413000, 1586000, CPU_MAX},
+-	{754, 850000, 0, 98, 100, 1, 0, 1794000, 413000, 1586000, CPU_MAX},
+-	{728, 850000, 0, 98, 100, 1, 0, 1794000, 413000,       0, 1560000},
+ 	{702, 850000, 0, 98, 100, 1, 0, 1794000, 413000,       0, 1560000},
+ 	{650, 800000, 0, 98, 100, 5, 0, 1794000, 413000,       0, CPU_MAX},
+ 	{600, 800000, 0, 78,  99, 9, 0, 1539000, 413000,       0, CPU_MAX},
+@@ -100,7 +103,7 @@ static int mif_min_table[] = {
+ 
+ static gpu_attribute gpu_config_attributes[GPU_CONFIG_LIST_END] = {
+ 	{GPU_MAX_CLOCK, 650},
+-	{GPU_MAX_CLOCK_LIMIT, 728},
++	{GPU_MAX_CLOCK_LIMIT, 962},
+ 	{GPU_MIN_CLOCK, 260},
+ 	{GPU_MIN_CLOCK_LIMIT, 260},
+ 	{GPU_DVFS_START_CLOCK, 260},
+@@ -180,6 +183,10 @@ int gpu_dvfs_decide_max_clock(struct exynos_context *platform)
+ 	if (!platform)
+ 		return -1;
+ 
++	/* no clocks for the new steps: they stay in the table, but out of reach */
++	if (!insomniac_gpu_steps_ready() && platform->gpu_max_clock_limit > 806)
++		platform->gpu_max_clock_limit = 806;
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/mailbox/samsung/apm-exynos.c b/drivers/mailbox/samsung/apm-exynos.c
+index 388241ba..d5760837 100644
+--- a/drivers/mailbox/samsung/apm-exynos.c
++++ b/drivers/mailbox/samsung/apm-exynos.c
+@@ -21,6 +21,7 @@
+ #include <linux/apm-exynos.h>
+ #include <asm/io.h>
+ #include <soc/samsung/asv-exynos.h>
++#include <soc/samsung/insomniac8890-gpu.h>
+ 
+ /* Add OPS */
+ struct cl_ops *cl_ops;
+@@ -110,6 +111,11 @@ int exynos_cl_dvfs_setup(unsigned int atlas_cl_limit, unsigned int apollo_cl_lim
+ }
+ EXPORT_SYMBOL_GPL(exynos_cl_dvfs_setup);
+ 
++#ifdef CONFIG_SOC_EXYNOS8890
++/* its voltage table ends at 806 MHz: no fine tuning above that */
++static bool gpu_at_new_step;
++#endif
++
+ /* exynos7420_cl_dvfs_start()
+  * cl_dvfs_start means os send cl_dvfs start command.
+  * We change voltage and frequency, after than start cl-dvfs.
+@@ -118,6 +124,11 @@ int exynos_cl_dvfs_start(unsigned int cl_domain)
+ {
+ 	int ret = 0;
+ 
++#ifdef CONFIG_SOC_EXYNOS8890
++	if (cl_domain == ID_G3D && gpu_at_new_step)
++		return 0;
++#endif
++
+ 	sec_core_lock();
+ 	cl_dvfs_lock();
+ 	if (cl_mode_status)
+@@ -137,6 +148,17 @@ int exynos_cl_dvfs_stop(unsigned int cl_domain, unsigned int level)
+ {
+ 	int ret = 0;
+ 
++#ifdef CONFIG_SOC_EXYNOS8890
++	/* the controller numbers the GPU's levels without the new steps */
++	if (cl_domain == ID_G3D) {
++		gpu_at_new_step = level < INSOMNIAC_GPU_STEPS;
++		if (gpu_at_new_step)
++			level = 0;
++		else if ((int)level > 0)
++			level -= INSOMNIAC_GPU_STEPS;
++	}
++#endif
++
+ 	sec_core_lock();
+ 	cl_dvfs_lock();
+ 	if (cl_mode_status)
+diff --git a/drivers/soc/samsung/pwrcal/Makefile b/drivers/soc/samsung/pwrcal/Makefile
+index f15041a6..4489da7d 100755
+--- a/drivers/soc/samsung/pwrcal/Makefile
++++ b/drivers/soc/samsung/pwrcal/Makefile
+@@ -14,5 +14,5 @@ obj-y				+= S5E8890/S5E8890-cmu.o S5E8890/S5E8890-pmu.o \
+ 				S5E8890/S5E8890-dfs.o S5E8890/S5E8890-asv.o \
+ 				S5E8890/S5E8890-syspwr.o S5E8890/S5E8890-vclk.o \
+ 				S5E8890/S5E8890-drampara.o S5E8890/S5E8890-pll.o \
+-				S5E8890/S5E8890-rae.o
++				S5E8890/S5E8890-rae.o S5E8890/S5E8890-insomniac.o
+ endif
+diff --git a/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-asv.c b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-asv.c
+index 350b7a75..e3a7e5af 100755
+--- a/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-asv.c
++++ b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-asv.c
+@@ -862,6 +862,8 @@ static void asv_ssa_init(void)
+ 	g3dm_subgrp_index = g3d_subgrp_index;
+ }
+ 
++extern void insomniac_gpu_steps_init(void);
++
+ static int asv_init(void)
+ {
+ 	struct vclk *vclk;
+@@ -914,6 +916,7 @@ static int asv_init(void)
+ 	asv_get_asvinfo();
+ 	asv_voltage_table_init();
+ 	asv_ssa_init();
++	insomniac_gpu_steps_init();
+ 
+ 	return 0;
+ }
+diff --git a/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-insomniac.c b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-insomniac.c
+new file mode 100644
+index 00000000..8e6fd17c
+--- /dev/null
++++ b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-insomniac.c
+@@ -0,0 +1,126 @@
++/*
++ * GPU steps above 806 MHz for the Exynos 8890
++ *
++ * The boot loader's table (ECT) has 12 GPU levels, but the GPU driver never
++ * uses three of them: 683, 572 and 455 MHz. This removes them, moves the other
++ * nine down and writes 962, 910 and 858 MHz into the three free rows on top.
++ * The number of levels stays 12. The new PLL settings go into the rows of
++ * three rates that no level uses.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <soc/samsung/insomniac8890-gpu.h>
++
++#include "../pwrcal-env.h"
++#include "../pwrcal.h"
++#include "../pwrcal-clk.h"
++#include "../pwrcal-vclk.h"
++#include "S5E8890-vclk.h"
++
++#define GPU_NEW			INSOMNIAC_GPU_STEPS
++#define G3D_LV			12
++#define G3D_MEMBERS		6
++
++/* 26 MHz x m / 4. Voltage of the core; the GPU driver has the memory's */
++static const struct {
++	unsigned int khz, m, uV;
++} gpu_new[GPU_NEW] = {
++	{ 962000, 148, 900000 },
++	{ 910000, 140, 850000 },
++	{ 858000, 132, 800000 },
++};
++
++static const unsigned int pll_unused[GPU_NEW] = {
++	764400000, 754000000, 728000000
++};
++static const unsigned int g3d_old[G3D_LV] = {
++	806000, 702000, 683000, 650000, 600000, 572000,
++	546000, 455000, 419000, 338000, 260000, 112000
++};
++static const unsigned char g3d_kept[G3D_LV - GPU_NEW] = {
++	0, 1, 3, 4, 6, 8, 9, 10, 11
++};
++
++static int (*g3d_asv_table)(unsigned int *table);
++
++bool insomniac_gpu_steps_ready(void)
++{
++	return g3d_asv_table != NULL;
++}
++
++/* the ECT's voltages follow the rows to their new places */
++static int insomniac_g3d_asv_table(unsigned int *table)
++{
++	int i, n = g3d_asv_table(table);
++
++	for (i = G3D_LV - 1; i >= GPU_NEW; i--)
++		table[i] = table[g3d_kept[i - GPU_NEW]];
++	for (i = 0; i < GPU_NEW; i++)
++		table[i] = gpu_new[i].uV;
++
++	return n;
++}
++
++/* at the end of asv_init(): the tables are there, nothing has used them yet */
++void insomniac_gpu_steps_init(void)
++{
++	struct pwrcal_vclk_dfs *g3d = to_dfs(cal_get_vclk(dvfs_g3d));
++	struct dfs_table *t = g3d->table;
++	struct pwrcal_pll_rate_table *slot[GPU_NEW] = { NULL };
++	struct pwrcal_pll *pll;
++	unsigned int *row = t->rate_table;
++	unsigned int i, j;
++
++	/* first look at everything, then change it */
++	if (!row || t->num_of_lv != G3D_LV || t->num_of_members != G3D_MEMBERS)
++		goto unknown;
++	for (i = 0; i < G3D_LV; i++)
++		if (row[i * G3D_MEMBERS] != g3d_old[i])
++			goto unknown;
++
++	pll = container_of(t->members[1], struct pwrcal_pll, clk);
++	for (i = 0; i < pll->rate_count; i++)
++		for (j = 0; j < GPU_NEW; j++)
++			if (pll->rate_table[i].rate == pll_unused[j])
++				slot[j] = &pll->rate_table[i];
++	if (!slot[0] || !slot[1] || !slot[2])
++		goto unknown;
++
++	for (i = G3D_LV - 1; i >= GPU_NEW; i--)
++		memcpy(row + i * G3D_MEMBERS,
++			row + g3d_kept[i - GPU_NEW] * G3D_MEMBERS,
++			G3D_MEMBERS * sizeof(*row));
++
++	for (i = 0; i < GPU_NEW; i++) {
++		slot[i]->rate = gpu_new[i].khz * 1000ULL;
++		slot[i]->pdiv = 4;
++		slot[i]->mdiv = gpu_new[i].m;
++		slot[i]->sdiv = 0;
++		slot[i]->kdiv = 0;
++
++		/* everything else like 806 MHz */
++		memcpy(row + i * G3D_MEMBERS, row + GPU_NEW * G3D_MEMBERS,
++			G3D_MEMBERS * sizeof(*row));
++		row[i * G3D_MEMBERS] = gpu_new[i].khz;
++		row[i * G3D_MEMBERS + 1] = gpu_new[i].khz;
++	}
++	t->max_freq = gpu_new[0].khz;
++
++	/* the boot loader left the GPU at a level that is gone: look it up again */
++	if (g3d->vclk.vfreq == 683000 || g3d->vclk.vfreq == 572000 ||
++	    g3d->vclk.vfreq == 455000)
++		g3d->vclk.vfreq = 0;
++
++	g3d_asv_table = g3d->dfsops->get_asv_table;
++	g3d->dfsops->get_asv_table = insomniac_g3d_asv_table;
++	pr_info("insomniac: GPU steps up to %u kHz\n", gpu_new[0].khz);
++	return;
++
++unknown:
++	pr_err("insomniac: unknown GPU tables, no steps above 806 MHz\n");
++}
+diff --git a/include/soc/samsung/insomniac8890-gpu.h b/include/soc/samsung/insomniac8890-gpu.h
+new file mode 100644
+index 00000000..cfbf02df
+--- /dev/null
++++ b/include/soc/samsung/insomniac8890-gpu.h
+@@ -0,0 +1,16 @@
++/*
++ * The GPU steps above 806 MHz, for the clock tables and for the GPU driver
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ */
++#ifndef __SOC_SAMSUNG_INSOMNIAC8890_GPU_H
++#define __SOC_SAMSUNG_INSOMNIAC8890_GPU_H
++
++#define INSOMNIAC_GPU_STEPS	3	/* 962, 910 and 858 MHz */
++
++/* true: the clock tables know the new steps */
++extern bool insomniac_gpu_steps_ready(void);
++
++#endif
+-- 
+2.43.0
+
