@@ -1,0 +1,48 @@
+From 858edbbcce7f6f42136040ea7de66552f5a5562e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 19:26:54 +0000
+Subject: [PATCH 5/5] gpu: exynos8890: let the GPU climb above 650 MHz
+
+The interactive governor leaves a step for the next higher one when the load is
+above max_threshold. That was 100 from 650 MHz up, which the load never
+exceeds. The GPU could jump to highspeed_clock from a low step, but the first
+moment below 98 % sent it back to 650, and there it stayed, whatever
+max_clock said.
+
+With 98 the GPU climbs one step at a time up to max_clock at 99 % load and
+more. The steps above 650 now wait as long as 650 before they go down (5
+samples, was 1). Nothing changes while max_clock is 650.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01S27ZDSCvo7B7qQYnVFtXJo
+---
+ .../arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
+index 08075ada..d2b3f8b8 100755
+--- a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
++++ b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
+@@ -80,12 +80,13 @@ void __iomem *g3d1_outstanding_regs;
+ /*  clk,vol,abb,min,max,down stay, pm_qos mem, pm_qos int, pm_qos cpu_kfc_min, pm_qos cpu_egl_max */
+ static gpu_dvfs_info gpu_dvfs_table_default[] = {
+ 	/* clocks: S5E8890-insomniac.c. The last value is the GPU memory's voltage */
+-	{962, 900000, 0, 98, 100, 1, 0, 1794000, 413000, 1586000, CPU_MAX, 925000},
+-	{910, 850000, 0, 98, 100, 1, 0, 1794000, 413000, 1586000, CPU_MAX, 887500},
+-	{858, 800000, 0, 98, 100, 1, 0, 1794000, 413000, 1586000, CPU_MAX, 862500},
+-	{806, 850000, 0, 98, 100, 1, 0, 1794000, 413000, 1586000, CPU_MAX},
+-	{702, 850000, 0, 98, 100, 1, 0, 1794000, 413000,       0, 1560000},
+-	{650, 800000, 0, 98, 100, 5, 0, 1794000, 413000,       0, CPU_MAX},
++	/* max_threshold 98: with 100, only highspeed_clock went above 650 MHz */
++	{962, 900000, 0, 98,  98, 5, 0, 1794000, 413000, 1586000, CPU_MAX, 925000},
++	{910, 850000, 0, 98,  98, 5, 0, 1794000, 413000, 1586000, CPU_MAX, 887500},
++	{858, 800000, 0, 98,  98, 5, 0, 1794000, 413000, 1586000, CPU_MAX, 862500},
++	{806, 850000, 0, 98,  98, 5, 0, 1794000, 413000, 1586000, CPU_MAX},
++	{702, 850000, 0, 98,  98, 5, 0, 1794000, 413000,       0, 1560000},
++	{650, 800000, 0, 98,  98, 5, 0, 1794000, 413000,       0, CPU_MAX},
+ 	{600, 800000, 0, 78,  99, 9, 0, 1539000, 413000,       0, CPU_MAX},
+ 	{546, 800000, 0, 78,  99, 1, 0, 1144000, 413000,       0, CPU_MAX},
+ 	{419, 800000, 0, 78,  85, 1, 0, 1144000, 267000,       0, CPU_MAX},
+-- 
+2.43.0
+

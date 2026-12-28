@@ -5,7 +5,9 @@ Patches for [HeroGrace-kernel](https://github.com/boloaimer/HeroGrace-kernel), m
 **State, 28 December 2026**
 
 - The same code runs on a real S7 edge: it boots, all GPU steps and voltages read back right, HeatGuard runs.
-- The overclocks themselves are still being tested. Voltages and top speeds are a starting point until then.
+- RAM at 1820, 1846 and 1872 MHz ran a 20 second memory test without an error (264 to 295 GB each) at the voltages below. The GPU steps above 806 are not tested under load yet.
+- At a GPU clock of 650 MHz the faster RAM changes nothing in 3DMark Slingshot: the GPU's own cores are the limit there. Higher GPU clocks are next.
+- 0005 is new. It works in the emulator with the phone's own governor code and has not run on a phone yet.
 - The public source with these patches compiles completely (GCC 13). In an emulator it writes the same clock registers as the tested phone kernel, in all 144 GPU and 528 RAM speed changes that were compared.
 
 | Patch | What it does | Needs |
@@ -14,6 +16,7 @@ Patches for [HeroGrace-kernel](https://github.com/boloaimer/HeroGrace-kernel), m
 | 0002 | `volt_table` of devfreq: a lock was never released after an unknown speed | nothing |
 | 0003 | GPU steps 858, 910 and 962 MHz | nothing |
 | 0004 | RAM overclock up to 1872 MHz, and HeatGuard at 98 °C | nothing, but the RAM is only useful with 0001 |
+| 0005 | The GPU no longer gets stuck at 650 MHz when `max_clock` is higher | 0003 for the new steps, the rest works without it |
 
 ## Apply
 
@@ -48,6 +51,12 @@ The boot loader's table (ECT) has 12 GPU levels, but the driver never uses 683, 
 - The phone still boots at 650. The user picks more through `max_clock` or an app like hKtweaks.
 - If the ECT looks different from what the code expects, nothing is changed and the limit goes back to 806.
 - The power controller (CL-DVFS) fine tunes the voltage by level number and has no values for the new steps. `apm-exynos.c` corrects the number and leaves the fine tuning off for the three new steps.
+
+## 0005: the GPU stuck at 650 MHz
+
+The table's fifth column is the load above which the governor goes one step up. It was 100 for every step from 650 MHz on, and the load never gets above 100. So with `max_clock` at 702 or 806 the GPU stayed at 650. `highspeed_clock` helps only from a low step: the first moment below 98 % load brings the GPU back to 650, for good.
+
+By hand, in `gpu_dvfs_table_default`: on all rows from 650 MHz up, `max_threshold` 100 becomes 98, and `down_staycount` 1 becomes 5, the value 650 already has. While `max_clock` is 650, nothing changes.
 
 ## 0004: RAM overclock
 
