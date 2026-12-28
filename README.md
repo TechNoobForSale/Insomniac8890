@@ -46,6 +46,7 @@ Your current source is newer than the public one, so 0003 will probably not fit 
 3. `GPU_MAX_CLOCK` and `GPU_TEMP_THROTTLING1` to 650, if they are at 702. 650 is Samsung's stock speed. THROTTLING1 must never be above `GPU_MAX_CLOCK`: the way back from that heat step then fails and the GPU stays slow.
 4. Remove the rows 754 and 728, if they are still there. The ECT has no clocks and no GPU memory voltage for them.
 5. The check in `gpu_dvfs_decide_max_clock()` and the `#include`.
+6. In `gpu_dvfs_governor.c`, the block in `gpu_dvfs_update_asv_table()` that keeps the voltage of the GPU memory above the core's.
 
 The GPU files are the ones of Mali r30p0, `drivers/gpu/arm/t8xx/r30p0`. HeatGuard needs `CONFIG_SEC_BSP=y`, which your configuration has.
 
