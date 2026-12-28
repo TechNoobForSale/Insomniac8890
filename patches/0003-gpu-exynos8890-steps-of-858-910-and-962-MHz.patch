@@ -1,7 +1,7 @@
 From 51344d7fd2622e42addc8ccc7a027cf5b7d1c5ef Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 17:38:03 +0000
-Subject: [PATCH 3/6] gpu: exynos8890: steps of 858, 910 and 962 MHz
+Subject: [PATCH 3/8] gpu: exynos8890: steps of 858, 910 and 962 MHz
 
 - S5E8890-insomniac.c puts the clocks into three rows of the ECT's table that
   the GPU driver never uses. Same PLL and dividers as 806 MHz.

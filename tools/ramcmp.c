@@ -1,6 +1,7 @@
 // Compares RAM speeds of the Galaxy S7 / S7 Edge (Exynos 8890) with stock.
-//   ramcmp <rounds> <MHz>:<uV> [<MHz>:<uV> ...]
+//   ramcmp <rounds> <MHz>:<uV>[:<bus MHz>] ...
 //   ramcmp 12 1539:0 1872:875000     1539 and 1716 are Samsung's own levels
+//   ramcmp 12 1794:0:988             stock RAM, faster bus between CPU and RAM
 // Goes through all speeds in every round, with the same memory pages and with
 // all other clocks held, and prints the median change against stock.
 // AutoSMP switches cores off by load, so it is paused during the test.
@@ -165,37 +166,6 @@ static int hold(const char *p, int v)
 		return printf("  can't hold %s\n", p), -1;
 	return 0;					/* stays open: that holds it */
 }
-static int bus;						/* asks for a level */
-static int ram(const char *text)
-{
-	int level = 1794000, fd;
-
-	if (strncmp(text, "level ", 6) == 0) {
-		level = atoi(text + 6) * 1000;
-		return write(bus, &level, 4) == 4 ? 0 : -1;
-	}
-	if (write(bus, &level, 4) != 4)
-		return -1;
-	fd = open(path("/sys/kernel/insomniac/ram"), O_WRONLY);
-	int ok = fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text);
-	if (fd >= 0)
-		close(fd);
-	return ok ? 0 : -1;
-}
-static void state(char *out, size_t size)
-{
-	char b[512], *p;
-	int fd = open(path("/sys/kernel/insomniac/ram"), O_RDONLY);
-	int r = fd < 0 ? 0 : read(fd, b, sizeof(b) - 1);
-
-	if (fd >= 0)
-		close(fd);
-	b[r > 0 ? r : 0] = 0;
-	p = strstr(b, "now: ");
-	snprintf(out, size, "%s", p ? p + 5 : "?");
-	out[strcspn(out, "\n")] = 0;
-}
-
 static int put(const char *p, const char *text)
 {
 	int fd = open(path(p), O_WRONLY), ok;
@@ -206,10 +176,52 @@ static int put(const char *p, const char *text)
 	close(fd);
 	return ok ? 0 : -1;
 }
+#define KNOB "/sys/kernel/insomniac/"
+struct speed { int mhz, uv, bus; };
+static int qos;						/* asks for a level */
+static int set(const struct speed *s)
+{
+	int own = s->mhz >= 1794, level = own ? 1794000 : s->mhz * 1000;
+	char b[32] = "stock\n";
+
+	if (write(qos, &level, 4) != 4)
+		return -1;
+	if (!own)					/* one of Samsung's levels */
+		return 0;
+	if (s->uv)
+		snprintf(b, sizeof(b), "%d %d\n", s->mhz, s->uv);
+	if (put(KNOB "ram", b))
+		return -1;
+	if (access(path(KNOB "bus"), F_OK))		/* test 1 has no bus knob */
+		return s->bus == 936 ? 0 : -1;
+	snprintf(b, sizeof(b), "%d 0\n", s->bus);
+	return put(KNOB "bus", b);
+}
+static void state(char *out, size_t size)
+{
+	char b[512], *p;
+	int fd = open(path(KNOB "ram"), O_RDONLY);
+	int r = fd < 0 ? 0 : read(fd, b, sizeof(b) - 1);
+
+	if (fd >= 0)
+		close(fd);
+	b[r > 0 ? r : 0] = 0;
+	p = strstr(b, "now: ");
+	snprintf(out, size, "%s", p ? p + 5 : "?");
+	out[strcspn(out, "\n")] = 0;
+	p = p ? strstr(p + 5, "now: ") : 0;
+	if (p) {
+		size_t n = strlen(out);
+
+		p[strcspn(p, ",\n")] = 0;
+		snprintf(out + n, size - n, ", bus %s", p + 5);
+	}
+}
+
 static int asmp_was_on;
 static void finish(void)
 {
-	ram("stock\n");
+	set(&(struct speed){ 1794, 0, 936 });
 	if (asmp_was_on)
 		put(ASMP, "1");
 }
@@ -246,25 +258,21 @@ static int cores(void)					/* lists the usable ones */
 int main(int argc, char **argv)
 {
 	static double v[MAXS][KINDS][MAXR], d[MAXR];
-	static char want[MAXS][64] = { "stock\n" }, seen[MAXS][160];
+	static struct speed want[MAXS] = { { 1794, 0, 936 } };
+	static char seen[MAXS][160];
 	int rounds = argc > 1 ? atoi(argv[1]) : 0, ns = 1;
 	uint32_t n = CHN / 64, *perm;
 
 	if (argc < 3 || argc - 1 > MAXS || rounds < 4 || rounds > MAXR)
-		return puts("ramcmp <rounds, 4 to 40> <MHz>:<uV> [up to 5 speeds]"), 1;
+		return puts("ramcmp <rounds, 4 to 40> <MHz>:<uV>[:<bus MHz>] [up to 5 speeds]"), 1;
 	for (int i = 2; i < argc; i++, ns++) {
-		int mhz = 0, uv = 0;
-
-		if (sscanf(argv[i], "%d:%d", &mhz, &uv) != 2)
+		want[ns].bus = 936;
+		if (sscanf(argv[i], "%d:%d:%d", &want[ns].mhz, &want[ns].uv, &want[ns].bus) < 2)
 			return printf("not a speed: %s\n", argv[i]), 1;
-		if (mhz < 1794)
-			snprintf(want[ns], sizeof(want[ns]), "level %d\n", mhz);
-		else
-			snprintf(want[ns], sizeof(want[ns]), "%d %d\n", mhz, uv);
 	}
 
-	bus = open(path("/dev/bus_throughput"), O_RDWR);
-	if (bus < 0 || ram("stock\n"))
+	qos = open(path("/dev/bus_throughput"), O_RDWR);
+	if (qos < 0 || set(&want[0]))
 		return puts("This needs root and the Insomniac kernel."), 1;
 	atexit(finish);
 	signal(SIGINT, quit);
@@ -311,7 +319,7 @@ int main(int argc, char **argv)
 		for (int k = 0; k < ns; k++) {
 			int s = (r + k) % ns;		/* takes turns at going first */
 
-			if (ram(want[s]))
+			if (set(&want[s]))
 				return puts("The kernel refused it"), 1;
 			usleep(60000);
 			v[s][READ][r] = bandwidth(READ, 0.25);

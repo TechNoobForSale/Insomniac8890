@@ -1,0 +1,524 @@
+From 48569e42c4127b01a4ffb0078889946b35c9f11a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 20:23:21 +0000
+Subject: [PATCH 7/8] soc: exynos8890: RAM up to 2080 MHz, and a faster bus
+
+RAM: steps of 26 MHz from 1794 to 2080. The timings are calculated from the
+boot loader's own row instead of a table for each speed. They give the stock
+rows for 1716 and 1794 MHz back bit by bit. On one S7 edge 1976 MHz ran clean at
+the stock 831.25 mV, and 2002 MHz only at 875 mV.
+
+Bus: at the top level the way from the CPUs to the RAM can run at 936 to 1040
+MHz, and the GPU's own way at the same speed instead of 800 MHz. Above 1872 the
+bus rises by itself, it must not be slower than half the RAM's speed. Above 936
+parts of the camera's clocks get faster too: don't use the camera then.
+
+New file: /sys/kernel/insomniac/bus, "<MHz> <0|1>", stock is "936 0".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01S27ZDSCvo7B7qQYnVFtXJo
+---
+ drivers/soc/samsung/insomniac8890.c      | 297 +++++++++++++++++++----
+ drivers/soc/samsung/insomniac8890_rows.h |  49 ----
+ 2 files changed, 251 insertions(+), 95 deletions(-)
+ delete mode 100644 drivers/soc/samsung/insomniac8890_rows.h
+
+diff --git a/drivers/soc/samsung/insomniac8890.c b/drivers/soc/samsung/insomniac8890.c
+index 1ddaa73c..00b3a27c 100644
+--- a/drivers/soc/samsung/insomniac8890.c
++++ b/drivers/soc/samsung/insomniac8890.c
+@@ -4,6 +4,8 @@
+  *  - RAM: the top level (1794 MHz) can run faster. The phone always boots with
+  *    the stock values, the change happens later, while the RAM runs at another
+  *    level. Its name stays 1794000 everywhere in the kernel.
++ *  - Bus: at that level the way from the CPUs to the RAM can run faster than
++ *    936 MHz, and the GPU's own way at the same speed instead of 800 MHz.
+  *  - HeatGuard: at the limit (98 C) the CPU and the GPU lose one speed step at
+  *    a time, and get it back when they have cooled down. Samsung's own steps
+  *    (from 76 C on) become the second line above it. The 115 C stop of the
+@@ -39,7 +41,7 @@
+ #include "../../devfreq/governor.h"
+ #include "../../thermal/samsung/exynos_thermal_common.h"
+ 
+-#define INSOMNIAC_VERSION	"0.1"
++#define INSOMNIAC_VERSION	"0.3"
+ 
+ /* what the RAM does by itself after the boot, INSOMNIAC_RAM_DELAY 0: nothing */
+ #ifndef INSOMNIAC_RAM_DELAY
+@@ -56,10 +58,11 @@ static struct workqueue_struct *insomniac_wq;
+ #define RAM_KHZ			1794000		/* the kernel's name of level 0 */
+ #define RAM_MHZ			1794
+ #define RAM_STEP		26		/* 3 steps of the PLL's multiplier */
++#define RAM_MHZ_MAX		2080		/* above 1872 only for tests */
+ #define RAM_SAFE_KHZ		1539000		/* runs here during the change */
+ #define RAM_PLL_M		207
+ #define RAM_PLL_P		3
+-#define RAM_SCI			936		/* MHz of the bus at level 0 */
++#define RAM_SWITCH_KHZ		528000		/* clock during the change, from BUS0_PLL */
+ #define RAM_UV_MIN		800000
+ #define RAM_UV_MAX		950000
+ 
+@@ -68,17 +71,89 @@ static struct workqueue_struct *insomniac_wq;
+ #define DRAM_WORDS		7
+ #define PHY_MHZ_SHIFT		20
+ 
+-/* 1794, 1820, 1846 and 1872 MHz */
+-static const u32 ram_rows[][SMC_WORDS + PHY_WORDS + DRAM_WORDS] = {
+-#include "insomniac8890_rows.h"
++/* the bus runs at half the speed of BUS3_PLL, 26 MHz x M / P */
++#define BUS_MHZ			936
++#define BUS_MHZ_MAX		1040		/* the PLL is rated up to 1000 */
++#define BUS_STEP		26		/* 8 steps of the PLL's multiplier */
++#define BUS_PLL_M		288
++#define BUS_PLL_P		4
++#define BUS_PLL_ROWS		6
++/* where the GPU's way gets its clock */
++#define GPU_BUS_800		1		/* BUS1_PLL */
++#define GPU_BUS_LIKE_BUS	4		/* BUS3_PLL / 2 */
++
++/* 1794 MHz: 26 controller, 5 PHY and 7 mode register words */
++#define RAM_WORDS		(SMC_WORDS + PHY_WORDS + DRAM_WORDS)
++static const u32 ram_stock[RAM_WORDS] = {
++	0x00081311, 0x11073926, 0x09000024, 0x00000100,
++	0x11090900, 0x001b0e05, 0x00070004, 0x00080004,
++	0x00001c04, 0x0d16221d, 0x3c281512, 0x0000120b,
++	0x0087010e, 0x0087010e, 0x000c1009, 0x07020907,
++	0x00000707, 0x00000116, 0x000008c2, 0x0003f7a0,
++	0x0001081a, 0x00001a07, 0x00000303, 0x2f220ee1,
++	0x222f1622, 0x00000014, 0x70291a00, 0x80100000,
++	0x4001a070, 0x6db3ffff, 0x00243f3f, 0x0000006e,
++	0x00000036, 0x000000f1, 0x04040404, 0x5d5d5d5d,
++	0x17171717, 0x26262626,
++};
++
++/*
++ * The controller's timings are times, counted in clocks of half the RAM's
++ * speed: ns x MHz / 1000, rounded up, plus a constant. The values give the
++ * stock rows for 1716 and 1794 MHz back bit by bit. What is not in here
++ * belongs to the latency class (RL 36, WL 16) and stays.
++ */
++#define NS(x)			((u16)((x) * 64 + 0.5))
++#define AT(word, byte)		((word) * 4 + (byte))
++#define RAM_TIMES_16BIT		3
++#define RAM_TREFI_WORD		18
++static const struct ram_time {
++	u8 at;
++	s8 add;
++	u16 ns;					/* 1/64 ns */
++} ram_times[] = {
++	{ AT(12, 0), 0, NS(150) },	{ AT(13, 0), 0, NS(150) },
++	{ AT(17, 0), 2, NS(153.75) },
++	{ AT(0, 0), 0, NS(9) },		{ AT(0, 1), 0, NS(10.5) },
++	{ AT(1, 0), 0, NS(21) },	{ AT(1, 1), 0, NS(31.5) },
++	{ AT(1, 2), 0, NS(3.75) },
++	{ AT(2, 0), 0, NS(20) },	{ AT(2, 3), 0, NS(5) },
++	{ AT(4, 1), 0, NS(5) },		{ AT(4, 2), 0, NS(5) },
++	{ AT(4, 3), 0, NS(9) },
++	{ AT(5, 1), 1, NS(7) },		{ AT(5, 2), 20, NS(3.4375) },
++	{ AT(9, 0), 2, NS(15) },	{ AT(9, 1), 1, NS(18.2) },
++	{ AT(9, 2), 13, NS(5) },	{ AT(9, 3), -6, NS(10.5) },
++	{ AT(10, 0), 0, NS(9.9375) },	{ AT(10, 1), 0, NS(11.4375) },
++	{ AT(10, 2), 0, NS(21.9375) },	{ AT(10, 3), 0, NS(33.375) },
++	{ AT(11, 0), 0, NS(5.9375) },	{ AT(11, 1), 0, NS(9.9375) },
++	{ AT(12, 2), 0, NS(75) },	{ AT(13, 2), 0, NS(75) },
++	{ AT(15, 0), 0, NS(3.75) },	{ AT(15, 1), 2, NS(3.75) },
++	{ AT(15, 3), 0, NS(3.75) },
++	{ AT(16, 0), 0, NS(3.75) },	{ AT(16, 1), 0, NS(3.75) },
++	{ AT(20, 0), 19, NS(3.4375) },	{ AT(21, 1), 19, NS(3.4375) },
++	{ AT(23, 0), 0, NS(125) },	{ AT(23, 1), 0, NS(7.5) },
++	{ AT(23, 2), 1, NS(18.2) },	{ AT(23, 3), 40, NS(3.4375) },
++	{ AT(24, 0), 1, NS(18.2) },	{ AT(24, 1), 13, NS(5) },
++	{ AT(24, 2), 40, NS(3.4375) },	{ AT(24, 3), 1, NS(18.2) },
+ };
+ 
+ static struct insomniac_ram_hw ram_hw;
+ static struct pwrcal_pll_rate_table *ram_pll;	/* NULL: not checked yet */
+ static struct dev_pm_opp *ram_opp;
+-static unsigned int ram_mhz = RAM_MHZ;
+-static unsigned int ram_phy = RAM_MHZ;
++static struct pwrcal_pll_rate_table bus_rows[BUS_PLL_ROWS + 1];
++static u32 *bus_rate, *gpu_bus_src;		/* in the row of level 0 */
++static struct pwrcal_clk *bus_pll, *gpu_bus_mux;
++static int (*stock_switch_freq)(u32 cur, u32 new, u32 *freq);
+ static unsigned long ram_stock_uV;
++
++static struct level0 {
++	unsigned int mhz;
++	unsigned int uV;			/* 0: stock */
++	unsigned int phy;
++	unsigned int bus;
++	unsigned int gpu_bus;			/* 0: 800 MHz, 1: like the bus */
++} ram = { RAM_MHZ, 0, RAM_MHZ, BUS_MHZ, 0 };
++static unsigned int bus_now = BUS_MHZ;		/* ram.bus, or what the RAM needs */
+ static bool ram_on;
+ static DEFINE_MUTEX(ram_lock);
+ 
+@@ -91,11 +166,62 @@ bool insomniac_ram_skips_cl_dvfs(void)
+ 	return ram_on && ram_hw.mif->new_idx == 0;
+ }
+ 
++/*
++ * BUS3_PLL can only get another speed while nothing runs from it. For the
++ * steps to and from an overclocked bus the RAM and the bus must therefore wait
++ * at BUS0_PLL, as they always do on the way to and from the slow levels.
++ */
++static int bus_switch_freq(u32 cur, u32 new, u32 *freq)
++{
++	int ret = stock_switch_freq(cur, new, freq);
++
++	if (bus_now != BUS_MHZ && (cur == RAM_KHZ || new == RAM_KHZ))
++		*freq = RAM_SWITCH_KHZ;
++
++	return ret;
++}
++
++/* the last thing that ram_check() does, only once */
++static int bus_check(void)
++{
++	struct dfs_table *table = ram_hw.table;
++	struct pwrcal_pll *pll;
++	int i;
++
++	for (i = 1; i < table->num_of_members; i++) {
++		if (!strcmp(table->members[i]->name, "BUS3_PLL")) {
++			bus_pll = table->members[i];
++			bus_rate = &table->rate_table[i];
++		}
++		if (!strcmp(table->members[i]->name, "TOP_MUX_ACLK_CCORE_G3D_800")) {
++			gpu_bus_mux = table->members[i];
++			gpu_bus_src = &table->rate_table[i];
++		}
++	}
++	if (!bus_pll || !gpu_bus_mux || *bus_rate != BUS_MHZ * 2000 ||
++	    *gpu_bus_src != GPU_BUS_800)
++		return -ENODEV;
++
++	/* all rows of the PLL are in use, add one */
++	pll = container_of(bus_pll, struct pwrcal_pll, clk);
++	if (pll->rate_count != BUS_PLL_ROWS)
++		return -ENODEV;
++	memcpy(bus_rows, pll->rate_table, BUS_PLL_ROWS * sizeof(*bus_rows));
++	bus_rows[BUS_PLL_ROWS].pdiv = BUS_PLL_P;
++	pll->rate_table = bus_rows;
++	pll->rate_count++;
++
++	stock_switch_freq = ram_hw.mif->ops.get_switch_freq;
++	ram_hw.mif->ops.get_switch_freq = bus_switch_freq;
++
++	return 0;
++}
++
+ /* does the kernel hold exactly the values that this file knows? */
+ static int ram_check(void)
+ {
+ 	struct pwrcal_pll *pll;
+-	const u32 *row = ram_rows[0];
++	const u32 *row = ram_stock;
+ 	unsigned int i;
+ 	int ret;
+ 
+@@ -108,7 +234,8 @@ static int ram_check(void)
+ 
+ 	if (ram_hw.table->rate_table[0] != RAM_KHZ ||
+ 	    ram_hw.table->rate_table[1] != RAM_MHZ * 2000 ||
+-	    ram_hw.pscdc[3] != RAM_SCI || ram_hw.pscdc[4] != RAM_MHZ / 2 ||
++	    ram_hw.pscdc[0] != BUS_MHZ ||
++	    ram_hw.pscdc[3] != BUS_MHZ || ram_hw.pscdc[4] != RAM_MHZ / 2 ||
+ 	    ram_hw.mif->opp_list[0].freq != RAM_KHZ ||
+ 	    memcmp(ram_hw.smc, row, SMC_WORDS * 4) ||
+ 	    memcmp(ram_hw.phy, row + SMC_WORDS, PHY_WORDS * 4) ||
+@@ -128,55 +255,101 @@ static int ram_check(void)
+ 		if (pll->rate_table[i].rate == RAM_MHZ * 2000000ULL &&
+ 		    pll->rate_table[i].pdiv == RAM_PLL_P &&
+ 		    pll->rate_table[i].mdiv == RAM_PLL_M) {
+-			ram_pll = &pll->rate_table[i];
+-			return 0;
++			ret = bus_check();
++			if (!ret)
++				ram_pll = &pll->rate_table[i];
++			return ret;
+ 		}
+ 	}
+ 
+ 	return -ENODEV;
+ }
+ 
+-/* the RAM must run at another level */
+-static void ram_write(unsigned int mhz, unsigned long uV, unsigned int phy)
++static void ram_row(u32 *row, unsigned int mhz)
+ {
+-	unsigned int step = (mhz - RAM_MHZ) / RAM_STEP;
+-	const u32 *row = ram_rows[step];
++	const struct ram_time *t = ram_times;
++	unsigned int i;
++	int v;
++
++	memcpy(row, ram_stock, sizeof(ram_stock));
++	for (i = 0; i < ARRAY_SIZE(ram_times); i++, t++) {
++		v = DIV_ROUND_UP(t->ns * mhz, 64000) + t->add;
++		if (i < RAM_TIMES_16BIT)
++			*(u16 *)((u8 *)row + t->at) = v;
++		else
++			((u8 *)row)[t->at] = min(v, 255);
++	}
++	row[RAM_TREFI_WORD] = DIV_ROUND_UP(5 * mhz - 4, 8) * 2;
++}
+ 
+-	ram_pll->rate = mhz * 2000000ULL;
++/* the RAM must run at another level */
++static void ram_write(const struct level0 *new)
++{
++	unsigned int step = (new->mhz - RAM_MHZ) / RAM_STEP;
++	unsigned long uV = new->uV ? new->uV : ram_stock_uV;
++	unsigned int smc = new->mhz / 2;
++	unsigned int bus = new->bus;
++	u32 row[RAM_WORDS];
++
++	ram_row(row, new->mhz);
++	/* the bus must not be slower than the RAM's controller */
++	while (bus < smc)
++		bus += BUS_STEP;
++	bus_now = bus;
++
++	ram_pll->rate = new->mhz * 2000000ULL;
+ 	ram_pll->mdiv = RAM_PLL_M + 3 * step;
+-	ram_hw.table->rate_table[1] = mhz * 2000;
+-	ram_hw.pscdc[4] = mhz / 2;
++	ram_hw.table->rate_table[1] = new->mhz * 2000;
+ 
+ 	memcpy(ram_hw.smc, row, SMC_WORDS * 4);
+ 	memcpy(ram_hw.phy, row + SMC_WORDS, PHY_WORDS * 4);
+ 	memcpy(ram_hw.dram, row + SMC_WORDS + PHY_WORDS, DRAM_WORDS * 4);
+-	ram_hw.phy[0] = phy << PHY_MHZ_SHIFT |
++	ram_hw.phy[0] = new->phy << PHY_MHZ_SHIFT |
+ 			(row[SMC_WORDS] & ((1 << PHY_MHZ_SHIFT) - 1));
+ 
++	bus_rows[BUS_PLL_ROWS].rate = bus * 2000000ULL;
++	bus_rows[BUS_PLL_ROWS].mdiv = BUS_PLL_M +
++			(bus - BUS_MHZ) / BUS_STEP * 8;
++	*bus_rate = bus * 2000;
++	ram_hw.pscdc[0] = bus;
++	/*
++	 * Only the ratio of these two counts, 1539 MHz has 500:481 for 800:769.
++	 * Smaller numbers keep it below 1024. Both are multiples of 13.
++	 */
++	if (bus > 1000) {
++		bus = bus / 13 * 6;
++		smc = smc / 13 * 6;
++	}
++	ram_hw.pscdc[3] = bus;
++	ram_hw.pscdc[4] = smc;
++	*gpu_bus_src = new->gpu_bus ? GPU_BUS_LIKE_BUS : GPU_BUS_800;
++
+ 	ram_opp->u_volt = uV;
+ 	ram_hw.mif->opp_list[0].volt = uV;
+ }
+ 
+-/* RAM_MHZ with uV 0 brings everything back to stock */
+-static int ram_set(unsigned int mhz, unsigned long uV, unsigned int phy)
++/* everything belongs to level 0 and changes together, under ram_lock */
++static int ram_set(const struct level0 *new)
+ {
+ 	struct devfreq *df;
+ 	unsigned long max;
+-	bool on = uV != 0;
+ 	int ret;
+ 
+-	if (mhz < RAM_MHZ || (mhz - RAM_MHZ) % RAM_STEP ||
+-	    (mhz - RAM_MHZ) / RAM_STEP >= ARRAY_SIZE(ram_rows))
++	if (new->mhz < RAM_MHZ || (new->mhz - RAM_MHZ) % RAM_STEP ||
++	    new->mhz > RAM_MHZ_MAX)
+ 		return -EINVAL;
+-	if (on && (uV < RAM_UV_MIN || uV > RAM_UV_MAX || uV % 6250))
++	if (new->uV && (new->uV < RAM_UV_MIN || new->uV > RAM_UV_MAX ||
++			new->uV % 6250))
+ 		return -EINVAL;
+-	if (phy < RAM_MHZ || phy > mhz)
++	if (new->phy < RAM_MHZ || new->phy > new->mhz)
++		return -EINVAL;
++	if (new->bus < BUS_MHZ || new->bus > BUS_MHZ_MAX ||
++	    (new->bus - BUS_MHZ) % BUS_STEP || new->gpu_bus > 1)
+ 		return -EINVAL;
+ 
+-	mutex_lock(&ram_lock);
+ 	ret = ram_check();
+-	if (ret || (!on && !ram_on))
+-		goto out;
++	if (ret)
++		return ret;
+ 
+ 	df = ram_hw.mif->devfreq;
+ 	mutex_lock(&df->lock);
+@@ -188,17 +361,15 @@ static int ram_set(unsigned int mhz, unsigned long uV, unsigned int phy)
+ 	if (!ret) {
+ 		if (!ram_on)
+ 			ram_stock_uV = ram_opp->u_volt;
+-		ram_write(mhz, on ? uV : ram_stock_uV, phy);
+-		ram_mhz = mhz;
+-		ram_phy = phy;
+-		ram_on = on;
++		ram_write(new);
++		ram = *new;
++		ram_on = ram.uV || ram.bus != BUS_MHZ || ram.gpu_bus;
+ 	}
+ 	*ram_hw.max_freq = max;
+ 	update_devfreq(df);
+ 	mutex_unlock(&df->lock);
+-out:
+-	mutex_unlock(&ram_lock);
+-	pr_info("insomniac: RAM %u MHz %lu uV PHY %u: %d\n", mhz, uV, phy, ret);
++	pr_info("insomniac: RAM %u MHz %u uV PHY %u bus %u %u: %d\n", new->mhz,
++		new->uV, new->phy, new->bus, new->gpu_bus, ret);
+ 
+ 	return ret;
+ }
+@@ -223,9 +394,15 @@ static ssize_t ram_show(struct kobject *kobj, struct kobj_attribute *attr,
+ 	len = scnprintf(buf, PAGE_SIZE,
+ 		"top level: %u MHz %lu uV PHY %u%s\n"
+ 		"now: level %d, PLL %u MHz, %d uV\n",
+-		ram_mhz, ram_opp->u_volt, ram_phy, ram_on ? "" : " (stock)",
++		ram.mhz, ram_opp->u_volt, ram.phy, ram.uV ? "" : " (stock)",
+ 		ram_hw.mif->old_idx, pll / 2000000,
+ 		regulator_get_voltage(ram_hw.mif->vdd));
++	pll = (unsigned int)pwrcal_pll_get_rate(bus_pll);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++		"bus: %u MHz, GPU's way: %u MHz\n"
++		"now: %u MHz, GPU's way from source %d\n",
++		bus_now, ram.gpu_bus ? bus_now : 800, pll / 2000000,
++		pwrcal_mux_get_src(gpu_bus_mux));
+ 	mutex_unlock(&ram_hw.mif->devfreq->lock);
+ 	mutex_unlock(&ram_lock);
+ 
+@@ -236,15 +413,33 @@ static ssize_t ram_show(struct kobject *kobj, struct kobj_attribute *attr,
+ static ssize_t ram_store(struct kobject *kobj, struct kobj_attribute *attr,
+ 				const char *buf, size_t count)
+ {
+-	unsigned int mhz, uV, phy = RAM_MHZ;
+-	int ret;
++	struct level0 new;
++	int ret = -EINVAL;
+ 
+-	if (sysfs_streq(buf, "stock"))
+-		ret = ram_set(RAM_MHZ, 0, RAM_MHZ);
+-	else if (sscanf(buf, "%u %u %u", &mhz, &uV, &phy) >= 2 && uV)
+-		ret = ram_set(mhz, uV, phy);
+-	else
+-		ret = -EINVAL;
++	mutex_lock(&ram_lock);
++	new = ram;
++	new.mhz = new.phy = RAM_MHZ;
++	new.uV = 0;
++	if (sysfs_streq(buf, "stock") ||
++	    (sscanf(buf, "%u %u %u", &new.mhz, &new.uV, &new.phy) >= 2 && new.uV))
++		ret = ram_set(&new);
++	mutex_unlock(&ram_lock);
++
++	return ret ? ret : count;
++}
++
++/* "<MHz> <0|1>", 1: the GPU's way like the bus. "936 0" is stock */
++static ssize_t bus_store(struct kobject *kobj, struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct level0 new;
++	int ret = -EINVAL;
++
++	mutex_lock(&ram_lock);
++	new = ram;
++	if (sscanf(buf, "%u %u", &new.bus, &new.gpu_bus) == 2)
++		ret = ram_set(&new);
++	mutex_unlock(&ram_lock);
+ 
+ 	return ret ? ret : count;
+ }
+@@ -252,7 +447,14 @@ static ssize_t ram_store(struct kobject *kobj, struct kobj_attribute *attr,
+ #if INSOMNIAC_RAM_DELAY
+ static void ram_work_fn(struct work_struct *work)
+ {
+-	ram_set(INSOMNIAC_RAM_MHZ, INSOMNIAC_RAM_UV, RAM_MHZ);
++	struct level0 new;
++
++	mutex_lock(&ram_lock);
++	new = ram;
++	new.mhz = INSOMNIAC_RAM_MHZ;
++	new.uV = INSOMNIAC_RAM_UV;
++	ram_set(&new);
++	mutex_unlock(&ram_lock);
+ }
+ static struct delayed_work ram_work;
+ #endif
+@@ -577,13 +779,16 @@ static ssize_t version_show(struct kobject *kobj, struct kobj_attribute *attr,
+ 
+ static struct kobj_attribute version_attr = __ATTR_RO(version);
+ static struct kobj_attribute ram_attr = __ATTR(ram, 0644, ram_show, ram_store);
++static struct kobj_attribute bus_attr = __ATTR(bus, 0644, ram_show, bus_store);
+ static struct kobj_attribute heat_attr = __ATTR(heat, 0644, heat_show, heat_store);
+ static struct kobj_attribute heat_limit_attr =
+ 	__ATTR(heat_limit, 0644, heat_limit_show, heat_limit_store);
+ 
++
+ static struct attribute *insomniac_attrs[] = {
+ 	&version_attr.attr,
+ 	&ram_attr.attr,
++	&bus_attr.attr,
+ 	&heat_attr.attr,
+ 	&heat_limit_attr.attr,
+ 	NULL,
+diff --git a/drivers/soc/samsung/insomniac8890_rows.h b/drivers/soc/samsung/insomniac8890_rows.h
+deleted file mode 100644
+index 4f2d3b61..00000000
+--- a/drivers/soc/samsung/insomniac8890_rows.h
++++ /dev/null
+@@ -1,49 +0,0 @@
+-/* made by ramrows.py: 26 controller, 5 PHY and 7 mode register words per speed */
+-	{	/* 1794 MHz */
+-		0x00081311, 0x11073926, 0x09000024, 0x00000100,
+-		0x11090900, 0x001b0e05, 0x00070004, 0x00080004,
+-		0x00001c04, 0x0d16221d, 0x3c281512, 0x0000120b,
+-		0x0087010e, 0x0087010e, 0x000c1009, 0x07020907,
+-		0x00000707, 0x00000116, 0x000008c2, 0x0003f7a0,
+-		0x0001081a, 0x00001a07, 0x00000303, 0x2f220ee1,
+-		0x222f1622, 0x00000014, 0x70291a00, 0x80100000,
+-		0x4001a070, 0x6db3ffff, 0x00243f3f, 0x0000006e,
+-		0x00000036, 0x000000f1, 0x04040404, 0x5d5d5d5d,
+-		0x17171717, 0x26262626,
+-	},
+-	{	/* 1820 MHz */
+-		0x00081411, 0x11073a27, 0x0a000025, 0x00000100,
+-		0x110a0a00, 0x001b0e05, 0x00070004, 0x00080004,
+-		0x00001c04, 0x0e17231e, 0x3d281513, 0x0000130b,
+-		0x00890111, 0x00890111, 0x000c1009, 0x07020907,
+-		0x00000707, 0x0000011a, 0x000008e2, 0x0003f7a0,
+-		0x0001081a, 0x00001a07, 0x00000303, 0x2f230ee4,
+-		0x232f1723, 0x00000014, 0x70291a00, 0x80100000,
+-		0x4001a070, 0x6db3ffff, 0x00243f3f, 0x0000006e,
+-		0x00000036, 0x000000f1, 0x04040404, 0x5d5d5d5d,
+-		0x17171717, 0x26262626,
+-	},
+-	{	/* 1846 MHz */
+-		0x00081411, 0x11073b27, 0x0a000025, 0x00000100,
+-		0x110a0a00, 0x001b0e05, 0x00070004, 0x00080004,
+-		0x00001c04, 0x0e17231e, 0x3e291613, 0x0000130b,
+-		0x008b0115, 0x008b0115, 0x000c1009, 0x07020907,
+-		0x00000707, 0x0000011e, 0x00000904, 0x0003f7a0,
+-		0x0001081a, 0x00001a07, 0x00000303, 0x2f230ee7,
+-		0x232f1723, 0x00000014, 0x70291a00, 0x80100000,
+-		0x4001a070, 0x6db3ffff, 0x00243f3f, 0x0000006e,
+-		0x00000036, 0x000000f1, 0x04040404, 0x5d5d5d5d,
+-		0x17171717, 0x26262626,
+-	},
+-	{	/* 1872 MHz */
+-		0x00081411, 0x11083b28, 0x0a000026, 0x00000100,
+-		0x110a0a00, 0x001b0f05, 0x00070004, 0x00080004,
+-		0x00001c04, 0x0e17241f, 0x3f2a1613, 0x0000130c,
+-		0x008d0119, 0x008d0119, 0x000c1009, 0x08020a08,
+-		0x00000808, 0x00000122, 0x00000924, 0x0003f7a0,
+-		0x0001081a, 0x00001a07, 0x00000303, 0x2f240fea,
+-		0x242f1724, 0x00000014, 0x70291a00, 0x80100000,
+-		0x4001a070, 0x6db3ffff, 0x00243f3f, 0x0000006e,
+-		0x00000036, 0x000000f1, 0x04040404, 0x5d5d5d5d,
+-		0x17171717, 0x26262626,
+-	},
+-- 
+2.43.0
+

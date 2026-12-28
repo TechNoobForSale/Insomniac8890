@@ -4,12 +4,13 @@ Patches for [HeroGrace-kernel](https://github.com/boloaimer/HeroGrace-kernel), m
 
 **State, 28 December 2026**
 
-- The same code runs on a real S7 edge: it boots, all GPU steps and voltages read back right, HeatGuard runs.
-- RAM at 1820, 1846 and 1872 MHz ran a 20 second memory test without an error (264 to 295 GB each) at the voltages below. The GPU steps above 806 are not tested under load yet.
-- At a GPU clock of 650 MHz the faster RAM changes nothing in 3DMark Slingshot: the GPU's own cores are the limit there. Higher GPU clocks are next.
-- With 0005 on the phone and Android's cap lifted by hand (what 0006 does), the GPU goes to 806 MHz under load. Before, it never left 650.
-- **Open:** in the first 3DMark run at 806 MHz and 750 mV the picture froze for a moment and came back. Probably too little voltage: 806 had never really run before. Being checked.
-- The public source with these patches compiles completely (GCC 13). In an emulator it writes the same clock registers as the tested phone kernel, in all 144 GPU and 528 RAM speed changes that were compared.
+- The same code runs on a real S7 edge: it boots, all GPU steps and voltages read back right, HeatGuard runs. 0008 has only run in an emulator so far.
+- **The RAM overclock is real.** At the stock 831.25 mV every step up to 1976 MHz ran a 20 second memory test clean (240 GB or more each), and 2002 MHz gave 24 errors. At 875 mV 2002 is clean too.
+- **What it gives:** the GPU copies 5 to 6 % faster at 1950 and 2002 MHz. 3DMark Slingshot does not notice the RAM: even 1539 MHz costs only 2.5 % in graphics test 1.
+- With 0005 and 0006 the GPU really goes to 806 MHz. Slingshot, 806 against 650: test 1 +9 %, test 2 +19 %.
+- **Open:** in the first 3DMark run at 806 MHz and 750 mV the picture froze for a moment and came back. Probably too little voltage, 806 had never really run before. It runs at 775 mV now. The steps above 806 are not tested under load yet.
+- **Open:** the GPU's reads stay at 16.2 GB/s at every RAM speed. 0008 is there to find out why.
+- The public source with these patches compiles completely (GCC 13). In an emulator it writes the same clock registers as the tested phone kernel, in all 144 GPU and 924 RAM speed changes that were compared.
 
 | Patch | What it does | Needs |
 |---|---|---|
@@ -19,6 +20,8 @@ Patches for [HeroGrace-kernel](https://github.com/boloaimer/HeroGrace-kernel), m
 | 0004 | RAM overclock up to 1872 MHz, and HeatGuard at 98 °C | nothing, but the RAM is only useful with 0001 |
 | 0005 | The GPU no longer gets stuck at 650 MHz when `max_clock` is higher | 0003 for the new steps, the rest works without it |
 | 0006 | Android can no longer hold the GPU at 650 MHz through `/sys/kernel/gpu/gpu_max_clock` | nothing, one line |
+| 0007 | RAM steps up to 2080 MHz, and a faster bus to the RAM | 0004 |
+| 0008 | How many requests to the RAM the GPU may have open, adjustable | 0004 |
 
 ## Apply
 
@@ -66,24 +69,43 @@ The second reason for 650 MHz. Android writes 650 into `/sys/kernel/gpu/gpu_max_
 
 By hand, in `gpu_custom_interface.c`: `return count;` at the start of `set_kernel_sysfs_max_lock_dvfs()`. Heat limits have a lock of their own and still work.
 
-## 0004: RAM overclock
+## 0004 and 0007: RAM overclock
 
-The top level (1794 MHz) can run at 1820, 1846 or 1872. It keeps its name 1794000 everywhere, so everything that asks for the top speed goes on working.
+The top level (1794 MHz) can run at 1820 to 2080 MHz in steps of 26 (0004 alone: up to 1872). It keeps its name 1794000 everywhere, so everything that asks for the top speed goes on working.
 
-| MHz | PLL M (P 3) | SMC clock | First voltage to try |
-|---|---|---|---|
-| 1794 (stock) | 207 | 897 | 831.25 mV |
-| 1820 | 210 | 910 | 837.5 mV |
-| 1846 | 213 | 923 | 856.25 mV |
-| 1872 | 216 | 936 | 875 mV |
+| MHz | PLL M (P 3) | SMC clock | Bus | Tested on one phone |
+|---|---|---|---|---|
+| 1794 (stock) | 207 | 897 | 936 | 831.25 mV |
+| 1872 | 216 | 936 | 936 | clean at 831.25 mV |
+| 1950 | 225 | 975 | 988 | clean at 831.25 mV |
+| 1976 | 228 | 988 | 988 | clean at 831.25 mV, the last one |
+| 2002 | 231 | 1001 | 1014 | errors at 831.25 mV, clean at 875 mV |
+| 2028 to 2080 | 234 to 240 | 1014 to 1040 | 1014 to 1040 | not tested |
+
+These are short memory tests. For every day stay two steps below the first step with errors, or give it more voltage.
 
 How a change works: the RAM goes to 1539 MHz, then PLL, timings, bus ratio and voltage of the top level are rewritten, then it goes back up. It can be undone at any time.
 
-- The timings are in `insomniac8890_rows.h`. They were calculated from the way Samsung's own rows grow with the speed.
+- The timings are calculated from the way Samsung's own rows grow with the speed (`ram_times[]`). The formulas give the stock rows for 1716 and 1794 MHz back bit by bit.
 - The kernel first compares the stock row with the known one, for the S7 edge's RAM (type `0x01052201`). Another RAM type is refused with "unknown RAM table", and the phone stays stock.
-- 1872 is the sensible end: the bus above the RAM controller runs at 936 MHz.
+- The bus above the RAM controller must not be slower than half the RAM's speed. It runs at 936 MHz, so above 1872 it rises by itself. Its PLL (BUS3_PLL) is rated up to 2000 MHz, which is 1000 for the bus.
+- With the bus above 936 parts of the camera's clocks get faster too. Don't use the camera then, it is not tested.
 - The PHY has its own number for the speed. It stays at 1794 on purpose: on the Exynos 9611, changing that number alone froze the tablet.
 - `INSOMNIAC_RAM_DELAY` in `insomniac8890.c` is 0: the RAM changes only by hand. With 60, for example, it applies `INSOMNIAC_RAM_MHZ` and `INSOMNIAC_RAM_UV` 60 seconds after the boot. Don't switch it on before the speed is proven.
+
+## 0008: the GPU's open requests
+
+Samsung's bus traffic shaper (`bts-exynos8890.c`) lets each of the GPU's two ports have 32 requests to the RAM open at a time, and 16 below 419 MHz. The video decoder gets 1024 when it is busy.
+
+This is how fast the GPU moves data, measured on the phone with `tools/gpubw.c`. The speeds took turns, so heat was the same for all of them, and there was no wrong data in any run:
+
+| GPU 806 MHz | 1539 | 1794 (stock) | 1950 | 2002 | What limits it |
+|---|---|---|---|---|---|
+| Copy | -7 % | 7.2 to 7.5 GB/s | +5 to 6 % | +6 % | the RAM |
+| Write | -1 to -2 % | 15.7 to 16.2 GB/s | 0 to +1 % | 0 % | the GPU's clock, at 650 MHz it is 19 % slower |
+| Read | 0 % | 16.2 GB/s | 0 % | 0 % | neither of them |
+
+Reads also stay the same when the GPU's own way to the RAM runs at 936 or 988 instead of 800 MHz, and lose only 6 % with the GPU at 650. The limit on open requests would explain that, but it is **not proven**: the GPU itself may not be able to open more than 32 per port. The file `gpu_requests` changes the limit while the phone runs, `s7oc.sh traffic` compares 16, 64, 128 and 1024 with the stock 32.
 
 ## 0004: HeatGuard
 
@@ -97,10 +119,12 @@ Samsung's own steps stay as a second line, at 101 °C and more. The hardware sto
 |---|---|---|
 | `version` | version | |
 | `ram` | speed, voltage and PLL read back | `1820 837500` (MHz, µV) or `stock` |
+| `bus` | like `ram` | `936 1`: bus in MHz (936 to 1040 in steps of 26), and 1 if the GPU's own way should run like it instead of at 800 MHz. Stock is `936 0` |
+| `gpu_requests` | the limit, and what the hardware holds at both ports | 8 to 1024, stock is 32 |
 | `heat` | temperatures, highest values, limits | anything: starts a new measurement |
 | `heat_limit` | limit in °C | 60 to 100 |
 
-`tools/s7oc.sh` shows all of it on the phone, tests one RAM speed at a time with `ramcheck`, and measures the gain of several speeds in one run with `ramcmp` (both: `aarch64-linux-gnu-gcc -O2 -static -pthread x.c -o x`). `ramcmp` pauses AutoSMP while it measures: with AutoSMP on, only 2 of the 8 cores were awake at the start of a run, which made the bandwidth numbers useless. A clean result is only the first half. On our other phones, only a 3D load like 3DMark Slingshot found the last errors.
+`tools/s7oc.sh` shows all of it on the phone, tests one RAM speed at a time with `ramcheck`, and measures the gain of several speeds in one run with `ramcmp` (both: `aarch64-linux-gnu-gcc -O2 -static -pthread x.c -o x`). `ramcmp` pauses AutoSMP while it measures: with AutoSMP on, only 2 of the 8 cores were awake at the start of a run, which made the bandwidth numbers useless. `gpubw` does the same with the GPU doing the work, it needs the Android NDK. A clean result is only the first half. On our other phones, only a 3D load like 3DMark Slingshot found the last errors.
 
 ## Also seen in this kernel, not patched here
 
