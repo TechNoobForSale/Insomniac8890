@@ -4,7 +4,9 @@
 #   s7oc.sh try 1820        sets the RAM to one speed, checks it, back to stock
 #   s7oc.sh try 1820 850    the same with your own voltage in mV
 #   s7oc.sh keep 1820 [mV]  sets it, checks it and leaves it on until the restart
-#   s7oc.sh compare 1820    how much faster is it? Only after a clean try.
+#   s7oc.sh compare         1539, 1716 and 1872 MHz against stock, about a minute
+#   s7oc.sh compare 1820    the same for your own list. Only after a clean try.
+#   s7oc.sh compare 1872:860    with your own voltage in mV
 #                           1539 and 1716 are Samsung's own slower speeds
 #   s7oc.sh stock           RAM back to stock
 # A speed that is too fast freezes the phone: hold Volume Down + Power about
@@ -25,6 +27,7 @@ show() {
 	say "$(cat $K/ram)"
 	say "$(cat $K/heat)"
 	say "heat limit: $(cat $K/heat_limit) C"
+	say "AutoSMP (switches cores off by load): $(cat $R/sys/module/autosmp/parameters/enabled 2>/dev/null || echo none)"
 	P=$(find_gpu)
 	if [ -n "$P" ]; then
 		say "GPU max: $(cat $P/max_clock 2>/dev/null) MHz, limits by heat and others: $(cat $P/dvfs_max_lock_status 2>/dev/null)"
@@ -73,19 +76,25 @@ try() {
 }
 
 compare() {
-	mhz=$1; mv=${2:-$(default_mv $1)}
-	[ -n "$mv" ] || { echo "Speeds: 1539 1716 1820 1846 1872"; exit 1; }
-	say "comparing 1794 and $mhz MHz"
-	$D/ramcmp $mhz $(to_uv $mv) $ROUNDS > $D/ramcmp.out 2>&1
+	[ $# = 0 ] && set -- 1539 1716 1872
+	list=
+	for s in "$@"; do
+		mhz=${s%%:*}
+		case $s in *:*) mv=${s#*:} ;; *) mv=$(default_mv $mhz) ;; esac
+		[ -n "$mv" ] || { echo "Speeds: 1539 1716 1820 1846 1872"; exit 1; }
+		list="$list $mhz:$(to_uv $mv)"
+	done
+	say "comparing 1794 MHz with: $*"
+	$D/ramcmp ${ROUNDS:-12} $list > $D/ramcmp.out 2>&1
 	echo stock > $K/ram
 	cat $D/ramcmp.out; cat $D/ramcmp.out >> $LOG; sync
 }
 
 case "$1" in
 "") show ;;
-compare) compare $2 $3; say "  back at stock" ;;
+compare) shift; compare "$@"; say "  back at stock" ;;
 try) try $2 $3; rc=$?; echo stock > $K/ram; say "  back at stock"; exit $rc ;;
 keep) try $2 $3 || { echo stock > $K/ram; say "  back at stock"; exit 1; }; say "  stays on until the next restart" ;;
 stock) echo stock > $K/ram && say "RAM at stock" ;;
-*) sed -n '2,11p' "$0" ;;
+*) sed -n '2,13p' "$0" ;;
 esac

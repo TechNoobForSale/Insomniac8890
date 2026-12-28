@@ -1,14 +1,16 @@
-// Compares two RAM speeds of the Galaxy S7 / S7 Edge (Exynos 8890).
-//   ramcmp <MHz> <uV> [rounds]
-//   ramcmp 1539 0 [rounds]     against one of Samsung's own slower levels
-// Switches between stock and the given speed in every round, with the same
-// memory pages and with all other clocks held, and prints the median change.
+// Compares RAM speeds of the Galaxy S7 / S7 Edge (Exynos 8890) with stock.
+//   ramcmp <rounds> <MHz>:<uV> [<MHz>:<uV> ...]
+//   ramcmp 12 1539:0 1872:875000     1539 and 1716 are Samsung's own levels
+// Goes through all speeds in every round, with the same memory pages and with
+// all other clocks held, and prints the median change against stock.
+// AutoSMP switches cores off by load, so it is paused during the test.
 // A single run of ramcheck is not fit for that: from run to run its memory
 // lies elsewhere in the RAM and the small cores run at other speeds.
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,8 +22,12 @@
 #define MB (1024UL * 1024)
 #define SPD (24 * MB)
 #define CHN (64 * MB)
+#ifndef NT
 #define NT 8
+#endif
 #define MAXR 40
+#define MAXS 6
+#define ASMP "/sys/module/autosmp/parameters/enabled"
 
 enum { READ, WRITE, COPY, DELAY, KINDS };
 static const char *const names[KINDS] = { "read ", "write", "copy ", "delay" };
@@ -190,37 +196,93 @@ static void state(char *out, size_t size)
 	out[strcspn(out, "\n")] = 0;
 }
 
+static int put(const char *p, const char *text)
+{
+	int fd = open(path(p), O_WRONLY), ok;
+
+	if (fd < 0)
+		return -1;
+	ok = write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+	close(fd);
+	return ok ? 0 : -1;
+}
+static int asmp_was_on;
+static void finish(void)
+{
+	ram("stock\n");
+	if (asmp_was_on)
+		put(ASMP, "1");
+}
+static void quit(int sig)
+{
+	finish();
+	_exit(128 + sig);
+}
+static void all_cores_on(void)
+{
+	char b[4] = "", p[64];
+	int fd = open(path(ASMP), O_RDONLY);
+
+	if (fd >= 0) {
+		asmp_was_on = read(fd, b, 1) == 1 && (b[0] == 'Y' || b[0] == '1');
+		close(fd);
+	}
+	if (asmp_was_on)
+		put(ASMP, "0");				/* switches all cores on */
+	for (int i = 1; i < NT; i++) {
+		snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/online", i);
+		put(p, "1");
+	}
+}
+static int cores(void)					/* lists the usable ones */
+{
+	ncpu = 0;
+	for (int i = 0; i < NT; i++)
+		if (pin(i) == 0)
+			cpus[ncpu++] = i;
+	return ncpu;
+}
+
 int main(int argc, char **argv)
 {
-	static double v[2][KINDS][MAXR], d[MAXR];
-	char want[2][64] = { "stock\n" }, seen[2][160];
-	int rounds = argc > 3 ? atoi(argv[3]) : 12;
+	static double v[MAXS][KINDS][MAXR], d[MAXR];
+	static char want[MAXS][64] = { "stock\n" }, seen[MAXS][160];
+	int rounds = argc > 1 ? atoi(argv[1]) : 0, ns = 1;
 	uint32_t n = CHN / 64, *perm;
 
-	if (argc < 3 || rounds < 4 || rounds > MAXR)
-		return puts("ramcmp <MHz> <uV> [rounds, 4 to 40]"), 1;
-	if (atoi(argv[1]) < 1794)
-		snprintf(want[1], sizeof(want[1]), "level %s\n", argv[1]);
-	else
-		snprintf(want[1], sizeof(want[1]), "%s %s\n", argv[1], argv[2]);
+	if (argc < 3 || argc - 1 > MAXS || rounds < 4 || rounds > MAXR)
+		return puts("ramcmp <rounds, 4 to 40> <MHz>:<uV> [up to 5 speeds]"), 1;
+	for (int i = 2; i < argc; i++, ns++) {
+		int mhz = 0, uv = 0;
 
-	hold("/dev/cpu_online_min", 8);
+		if (sscanf(argv[i], "%d:%d", &mhz, &uv) != 2)
+			return printf("not a speed: %s\n", argv[i]), 1;
+		if (mhz < 1794)
+			snprintf(want[ns], sizeof(want[ns]), "level %d\n", mhz);
+		else
+			snprintf(want[ns], sizeof(want[ns]), "%d %d\n", mhz, uv);
+	}
+
+	bus = open(path("/dev/bus_throughput"), O_RDWR);
+	if (bus < 0 || ram("stock\n"))
+		return puts("This needs root and the Insomniac kernel."), 1;
+	atexit(finish);
+	signal(SIGINT, quit);
+	signal(SIGTERM, quit);
+	signal(SIGHUP, quit);
+	all_cores_on();
 	hold("/dev/cluster1_freq_max", 1872000);
 	hold("/dev/cluster1_freq_min", 1872000);
 	hold("/dev/cluster0_freq_max", 1274000);
 	hold("/dev/cluster0_freq_min", 1274000);
 	hold("/dev/device_throughput", 690000);
-	bus = open(path("/dev/bus_throughput"), O_RDWR);
-	if (bus < 0 || ram("stock\n"))
-		return puts("This needs root and the Insomniac kernel."), 1;
 	sleep(2);
-	for (int i = 0; i < NT; i++)
-		if (pin(i) == 0)
-			cpus[ncpu++] = i;
-	printf("  %d cores:", ncpu);
+	printf("  %d cores:", cores());
 	for (int i = 0; i < ncpu; i++)
 		printf(" %d", cpus[i]);
 	puts("");
+	if (ncpu < NT)
+		return puts("  not all 8 cores are on, so I measured nothing"), 1;
 
 	for (int i = 0; i < NT; i++) {
 		buf[i] = mmap(0, SPD, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -246,11 +308,11 @@ int main(int argc, char **argv)
 
 	bandwidth(READ, 0.3);				/* warm up */
 	for (int r = 0; r < rounds; r++)
-		for (int k = 0; k < 2; k++) {
-			int s = (r + k) & 1;		/* takes turns at going first */
+		for (int k = 0; k < ns; k++) {
+			int s = (r + k) % ns;		/* takes turns at going first */
 
 			if (ram(want[s]))
-				return ram("stock\n"), puts("The kernel refused it"), 1;
+				return puts("The kernel refused it"), 1;
 			usleep(60000);
 			v[s][READ][r] = bandwidth(READ, 0.25);
 			v[s][WRITE][r] = bandwidth(WRITE, 0.25);
@@ -258,15 +320,20 @@ int main(int argc, char **argv)
 			v[s][DELAY][r] = latency(0.15);
 			state(seen[s], sizeof(seen[s]));
 		}
-	ram("stock\n");
+	if (cores() < NT)
+		puts("  WARNING: some cores went off during the test");
 
-	printf("  stock: %s\n  new:   %s\n", seen[0], seen[1]);
-	for (int k = 0; k < KINDS; k++) {
-		for (int r = 0; r < rounds; r++)
-			d[r] = (v[1][k][r] / v[0][k][r] - 1) * 100;
-		printf("  %s %7.2f -> %7.2f %s  %+.1f %% (half of the rounds: %+.1f to %+.1f %%)\n",
-			names[k], at(v[0][k], rounds, .5), at(v[1][k], rounds, .5), units[k],
-			at(d, rounds, .5), at(d, rounds, .25), at(d, rounds, .75));
+	for (int s = 0; s < ns; s++) {
+		printf("  %s\n", seen[s]);
+		for (int k = 0; k < KINDS; k++) {
+			printf("    %s %7.2f %s", names[k], at(v[s][k], rounds, .5), units[k]);
+			for (int r = 0; r < rounds; r++)
+				d[r] = (v[s][k][r] / v[0][k][r] - 1) * 100;
+			if (s)
+				printf("  %+5.1f %%  (half of the rounds: %+.1f to %+.1f)",
+					at(d, rounds, .5), at(d, rounds, .25), at(d, rounds, .75));
+			puts("");
+		}
 	}
 	return 0;
 }
