@@ -1,7 +1,7 @@
 From 8a3bb49d88ba851406ae15470da6809c701b90df Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 17:36:56 +0000
-Subject: [PATCH 1/9] gpu: t8xx: r30p0: don't hold the RAM at 1539 MHz
+Subject: [PATCH 1/8] gpu: t8xx: r30p0: don't hold the RAM at 1539 MHz
 
 Samsung limits the RAM (MIF) to 1539 MHz while the GPU runs at 650 MHz or
 more, so it loses 14 % of its clock in exactly the moments that need it. With

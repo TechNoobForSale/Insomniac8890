@@ -1,7 +1,7 @@
-From 62127c398c4e2edb25aaa5a037ef1c11b54c75a4 Mon Sep 17 00:00:00 2001
+From 7a3d2cc71836ffb1827b8ef5afc1d5f80b168971 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 19:36:42 +0000
-Subject: [PATCH 6/9] gpu: t8xx: r30p0: ignore Android's cap in
+Subject: [PATCH 6/8] gpu: t8xx: r30p0: ignore Android's cap in
  /sys/kernel/gpu/gpu_max_clock
 
 Android writes 650 into this file. That sets the SYSFS maximum lock, which

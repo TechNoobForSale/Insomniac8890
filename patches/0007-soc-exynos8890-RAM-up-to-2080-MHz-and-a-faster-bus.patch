@@ -1,7 +1,7 @@
-From 48569e42c4127b01a4ffb0078889946b35c9f11a Mon Sep 17 00:00:00 2001
+From 340644aaec63a9ed8b0683e0f5723566631c1843 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 20:23:21 +0000
-Subject: [PATCH 7/9] soc: exynos8890: RAM up to 2080 MHz, and a faster bus
+Subject: [PATCH 7/8] soc: exynos8890: RAM up to 2080 MHz, and a faster bus
 
 RAM: steps of 26 MHz from 1794 to 2080. The timings are calculated from the
 boot loader's own row instead of a table for each speed. They give the stock

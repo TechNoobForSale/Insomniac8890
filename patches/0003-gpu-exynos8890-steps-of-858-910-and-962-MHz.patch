@@ -1,14 +1,17 @@
-From 51344d7fd2622e42addc8ccc7a027cf5b7d1c5ef Mon Sep 17 00:00:00 2001
+From 5e4c882202fd27c86364baf65748775219354cd6 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 17:38:03 +0000
-Subject: [PATCH 3/9] gpu: exynos8890: steps of 858, 910 and 962 MHz
+Subject: [PATCH 3/8] gpu: exynos8890: steps of 858, 910 and 962 MHz
 
 - S5E8890-insomniac.c puts the clocks into three rows of the ECT's table that
   the GPU driver never uses. Same PLL and dividers as 806 MHz.
 - The rows 754 and 728 of the driver's table are gone: the ECT has no clocks and
   no memory voltage for them.
-- Voltages: 800, 850 and 900 mV. They are a starting point, volt_table changes
-  them.
+- Voltages: the chip's own one for 806 MHz + 50, 100 and 150 mV, 800, 850 and
+  900 mV on the test phone. The GPU memory gets at least 25 mV more than the
+  core. volt_table changes them.
+- 806 MHz gets 25 mV more than Samsung's table: it froze once at 750 mV, and has
+  been fine at 775 mV.
 - The boot speed stays 650 MHz. The new steps are only the highest value that
   max_clock accepts.
 - The power controller (CL-DVFS) knows the GPU's levels by number and has no
@@ -17,16 +20,33 @@ Subject: [PATCH 3/9] gpu: exynos8890: steps of 858, 910 and 962 MHz
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01S27ZDSCvo7B7qQYnVFtXJo
 ---
+ .../r30p0/platform/exynos/gpu_dvfs_governor.c |   5 +
  .../r30p0/platform/exynos/gpu_exynos8890.c    |  13 +-
  drivers/mailbox/samsung/apm-exynos.c          |  22 +++
  drivers/soc/samsung/pwrcal/Makefile           |   2 +-
  .../soc/samsung/pwrcal/S5E8890/S5E8890-asv.c  |   3 +
- .../pwrcal/S5E8890/S5E8890-insomniac.c        | 126 ++++++++++++++++++
+ .../pwrcal/S5E8890/S5E8890-insomniac.c        | 130 ++++++++++++++++++
  include/soc/samsung/insomniac8890-gpu.h       |  16 +++
- 6 files changed, 178 insertions(+), 4 deletions(-)
+ 7 files changed, 187 insertions(+), 4 deletions(-)
  create mode 100644 drivers/soc/samsung/pwrcal/S5E8890/S5E8890-insomniac.c
  create mode 100644 include/soc/samsung/insomniac8890-gpu.h
 
+diff --git a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_dvfs_governor.c b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_dvfs_governor.c
+index 7d8db73d..ca771ffc 100755
+--- a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_dvfs_governor.c
++++ b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_dvfs_governor.c
+@@ -314,6 +314,11 @@ static int gpu_dvfs_update_asv_table(struct exynos_context *platform)
+ 			}
+ 		}
+ 	}
++
++	/* the new steps are not in the table: their memory stays above the core */
++	for (i = 0; i < dvfs_table_size && dvfs_table[i].clock > 806; i++)
++		dvfs_table[i].g3dm_voltage = max(dvfs_table[i].g3dm_voltage,
++						 dvfs_table[i].voltage + 25000);
+ #else
+ 	DVFS_ASSERT(platform);
+ 
 diff --git a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c b/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
 index ebb9ed26..08075ada 100755
 --- a/drivers/gpu/arm/t8xx/r30p0/platform/exynos/gpu_exynos8890.c
@@ -161,10 +181,10 @@ index 350b7a75..e3a7e5af 100755
  }
 diff --git a/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-insomniac.c b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-insomniac.c
 new file mode 100644
-index 00000000..8e6fd17c
+index 00000000..21f54247
 --- /dev/null
 +++ b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-insomniac.c
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,130 @@
 +/*
 + * GPU steps above 806 MHz for the Exynos 8890
 + *
@@ -193,13 +213,16 @@ index 00000000..8e6fd17c
 +#define G3D_LV			12
 +#define G3D_MEMBERS		6
 +
-+/* 26 MHz x m / 4. Voltage of the core; the GPU driver has the memory's */
++/*
++ * 26 MHz x m / 4. Core voltage above the chip's own one for 806 MHz; the GPU
++ * driver has the memory's
++ */
 +static const struct {
 +	unsigned int khz, m, uV;
 +} gpu_new[GPU_NEW] = {
-+	{ 962000, 148, 900000 },
-+	{ 910000, 140, 850000 },
-+	{ 858000, 132, 800000 },
++	{ 962000, 148, 150000 },
++	{ 910000, 140, 100000 },
++	{ 858000, 132, 50000 },
 +};
 +
 +static const unsigned int pll_unused[GPU_NEW] = {
@@ -228,7 +251,8 @@ index 00000000..8e6fd17c
 +	for (i = G3D_LV - 1; i >= GPU_NEW; i--)
 +		table[i] = table[g3d_kept[i - GPU_NEW]];
 +	for (i = 0; i < GPU_NEW; i++)
-+		table[i] = gpu_new[i].uV;
++		table[i] = table[GPU_NEW] + gpu_new[i].uV;
++	table[GPU_NEW] += 25000;		/* 806 MHz froze without it */
 +
 +	return n;
 +}

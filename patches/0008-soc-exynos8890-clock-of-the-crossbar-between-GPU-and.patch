@@ -1,7 +1,7 @@
-From 4daba0c76a7718910ac2c5531fb2684dc3588647 Mon Sep 17 00:00:00 2001
+From f2a0f358650d2d7a6a26416d13476cba3479eefa Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Mon, 28 Dec 2026 20:52:05 +0000
-Subject: [PATCH 9/9] soc: exynos8890: clock of the crossbar between GPU and
+Date: Mon, 28 Dec 2026 21:08:06 +0000
+Subject: [PATCH 8/8] soc: exynos8890: clock of the crossbar between GPU and
  RAM
 
 ACLK_CCORE_528 is what limits the GPU's reads: they stay at 16.2 GB/s from
@@ -23,15 +23,18 @@ change its speed while these INT levels could be running from it.
 On a phone, with the RAM at 1794 MHz all the time, 400 and 468 MHz lower the
 reads by 24.1 and 11.3 %, and 624 MHz raises them by 15.5 %.
 
+INSOMNIAC_RAM_DELAY now applies the crossbar together with the RAM. Writing to
+one of the files before that cancels it.
+
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01S27ZDSCvo7B7qQYnVFtXJo
 ---
  drivers/devfreq/exynos/exynos8890_bus_int.c   |   6 +
  drivers/devfreq/exynos/exynos8890_bus_mif.c   |   6 +-
- drivers/soc/samsung/insomniac8890.c           | 277 +++++++++++++++---
+ drivers/soc/samsung/insomniac8890.c           | 342 ++++++++++++++----
  .../soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c  |   6 +
  include/soc/samsung/insomniac8890.h           |  10 +
- 5 files changed, 271 insertions(+), 34 deletions(-)
+ 5 files changed, 301 insertions(+), 69 deletions(-)
 
 diff --git a/drivers/devfreq/exynos/exynos8890_bus_int.c b/drivers/devfreq/exynos/exynos8890_bus_int.c
 index 661c0aef..8fa8c4f0 100644
@@ -85,27 +88,45 @@ index 3d69b91d..56f18094 100644
  	return 0;
  }
 diff --git a/drivers/soc/samsung/insomniac8890.c b/drivers/soc/samsung/insomniac8890.c
-index ddc543e8..9aa588a3 100644
+index 00b3a27c..a99fdd25 100644
 --- a/drivers/soc/samsung/insomniac8890.c
 +++ b/drivers/soc/samsung/insomniac8890.c
-@@ -6,6 +6,7 @@
+@@ -6,6 +6,9 @@
   *    level. Its name stays 1794000 everywhere in the kernel.
   *  - Bus: at that level the way from the CPUs to the RAM can run faster than
   *    936 MHz, and the GPU's own way at the same speed instead of 800 MHz.
 + *  - Crossbar: the clock of the last junction between the GPU and the RAM
-  *  - Traffic: how many requests the GPU may have open at each of its two ports
-  *    to the RAM. Samsung allows 32.
++ *  - Traffic: how many requests the GPU may have open at each of its two ports
++ *    to the RAM. Samsung allows 32.
   *  - HeatGuard: at the limit (98 C) the CPU and the GPU lose one speed step at
-@@ -43,7 +44,7 @@
+  *    a time, and get it back when they have cooled down. Samsung's own steps
+  *    (from 76 C on) become the second line above it. The 115 C stop of the
+@@ -41,14 +44,20 @@
  #include "../../devfreq/governor.h"
  #include "../../thermal/samsung/exynos_thermal_common.h"
  
--#define INSOMNIAC_VERSION	"0.4"
-+#define INSOMNIAC_VERSION	"0.5"
+-#define INSOMNIAC_VERSION	"0.3"
++#define INSOMNIAC_VERSION	"1.0"
  
- /* what the RAM does by itself after the boot, INSOMNIAC_RAM_DELAY 0: nothing */
+-/* what the RAM does by itself after the boot, INSOMNIAC_RAM_DELAY 0: nothing */
++/*
++ * What the RAM and the crossbar do by themselves after the boot. DELAY 0:
++ * nothing. Writing to one of the files before that cancels it.
++ */
  #ifndef INSOMNIAC_RAM_DELAY
-@@ -84,6 +85,29 @@ static struct workqueue_struct *insomniac_wq;
+ #define INSOMNIAC_RAM_DELAY	0		/* s */
+ #endif
+-#define INSOMNIAC_RAM_MHZ	1872
+-#define INSOMNIAC_RAM_UV	875000
++#ifndef INSOMNIAC_RAM_MHZ
++#define INSOMNIAC_RAM_MHZ	2054
++#define INSOMNIAC_RAM_UV	900000
++#define INSOMNIAC_XBAR		3		/* in xbar_steps, 0: stock */
++#endif
+ 
+ static struct workqueue_struct *insomniac_wq;
+ 
+@@ -82,6 +91,29 @@ static struct workqueue_struct *insomniac_wq;
  #define GPU_BUS_800		1		/* BUS1_PLL */
  #define GPU_BUS_LIKE_BUS	4		/* BUS3_PLL / 2 */
  
@@ -135,7 +156,7 @@ index ddc543e8..9aa588a3 100644
  /* 1794 MHz: 26 controller, 5 PHY and 7 mode register words */
  #define RAM_WORDS		(SMC_WORDS + PHY_WORDS + DRAM_WORDS)
  static const u32 ram_stock[RAM_WORDS] = {
-@@ -147,6 +171,9 @@ static u32 *bus_rate, *gpu_bus_src;		/* in the row of level 0 */
+@@ -145,6 +177,9 @@ static u32 *bus_rate, *gpu_bus_src;		/* in the row of level 0 */
  static struct pwrcal_clk *bus_pll, *gpu_bus_mux;
  static int (*stock_switch_freq)(u32 cur, u32 new, u32 *freq);
  static unsigned long ram_stock_uV;
@@ -145,7 +166,7 @@ index ddc543e8..9aa588a3 100644
  
  static struct level0 {
  	unsigned int mhz;
-@@ -154,7 +181,8 @@ static struct level0 {
+@@ -152,7 +187,8 @@ static struct level0 {
  	unsigned int phy;
  	unsigned int bus;
  	unsigned int gpu_bus;			/* 0: 800 MHz, 1: like the bus */
@@ -155,7 +176,7 @@ index ddc543e8..9aa588a3 100644
  static unsigned int bus_now = BUS_MHZ;		/* ram.bus, or what the RAM needs */
  static bool ram_on;
  static DEFINE_MUTEX(ram_lock);
-@@ -183,25 +211,69 @@ static int bus_switch_freq(u32 cur, u32 new, u32 *freq)
+@@ -181,25 +217,69 @@ static int bus_switch_freq(u32 cur, u32 new, u32 *freq)
  	return ret;
  }
  
@@ -239,7 +260,7 @@ index ddc543e8..9aa588a3 100644
  		return -ENODEV;
  
  	/* all rows of the PLL are in use, add one */
-@@ -284,6 +356,89 @@ static void ram_row(u32 *row, unsigned int mhz)
+@@ -282,6 +362,89 @@ static void ram_row(u32 *row, unsigned int mhz)
  	row[RAM_TREFI_WORD] = DIV_ROUND_UP(5 * mhz - 4, 8) * 2;
  }
  
@@ -329,7 +350,7 @@ index ddc543e8..9aa588a3 100644
  /* the RAM must run at another level */
  static void ram_write(const struct level0 *new)
  {
-@@ -325,15 +480,28 @@ static void ram_write(const struct level0 *new)
+@@ -323,15 +486,28 @@ static void ram_write(const struct level0 *new)
  	ram_hw.pscdc[3] = bus;
  	ram_hw.pscdc[4] = smc;
  	*gpu_bus_src = new->gpu_bus ? GPU_BUS_LIKE_BUS : GPU_BUS_800;
@@ -359,7 +380,7 @@ index ddc543e8..9aa588a3 100644
  	unsigned long max;
  	int ret;
  
-@@ -353,25 +521,29 @@ static int ram_set(const struct level0 *new)
+@@ -351,25 +527,29 @@ static int ram_set(const struct level0 *new)
  	if (ret)
  		return ret;
  
@@ -402,7 +423,7 @@ index ddc543e8..9aa588a3 100644
  
  	return ret;
  }
-@@ -379,7 +551,10 @@ static int ram_set(const struct level0 *new)
+@@ -377,7 +557,10 @@ static int ram_set(const struct level0 *new)
  static ssize_t ram_show(struct kobject *kobj, struct kobj_attribute *attr,
  				char *buf)
  {
@@ -414,7 +435,7 @@ index ddc543e8..9aa588a3 100644
  	ssize_t len;
  	int ret;
  
-@@ -400,11 +575,21 @@ static ssize_t ram_show(struct kobject *kobj, struct kobj_attribute *attr,
+@@ -398,67 +581,88 @@ static ssize_t ram_show(struct kobject *kobj, struct kobj_attribute *attr,
  		ram_hw.mif->old_idx, pll / 2000000,
  		regulator_get_voltage(ram_hw.mif->vdd));
  	pll = (unsigned int)pwrcal_pll_get_rate(bus_pll);
@@ -438,49 +459,120 @@ index ddc543e8..9aa588a3 100644
  	mutex_unlock(&ram_hw.mif->devfreq->lock);
  	mutex_unlock(&ram_lock);
  
-@@ -446,6 +631,29 @@ static ssize_t bus_store(struct kobject *kobj, struct kobj_attribute *attr,
+ 	return len;
+ }
+ 
+-/* "<MHz> <uV> [<PHY MHz>]", or "stock" */
+-static ssize_t ram_store(struct kobject *kobj, struct kobj_attribute *attr,
+-				const char *buf, size_t count)
++#if INSOMNIAC_RAM_DELAY
++static void ram_work_fn(struct work_struct *work)
+ {
+ 	struct level0 new;
+-	int ret = -EINVAL;
+ 
+ 	mutex_lock(&ram_lock);
+ 	new = ram;
+-	new.mhz = new.phy = RAM_MHZ;
+-	new.uV = 0;
+-	if (sysfs_streq(buf, "stock") ||
+-	    (sscanf(buf, "%u %u %u", &new.mhz, &new.uV, &new.phy) >= 2 && new.uV))
+-		ret = ram_set(&new);
++	new.mhz = INSOMNIAC_RAM_MHZ;
++	new.uV = INSOMNIAC_RAM_UV;
++	new.xbar = INSOMNIAC_XBAR;
++	ram_set(&new);
+ 	mutex_unlock(&ram_lock);
+-
+-	return ret ? ret : count;
+ }
++static struct delayed_work ram_work;
++#endif
+ 
+-/* "<MHz> <0|1>", 1: the GPU's way like the bus. "936 0" is stock */
+-static ssize_t bus_store(struct kobject *kobj, struct kobj_attribute *attr,
++/*
++ * ram:      "<MHz> <uV> [<PHY MHz>]", or "stock"
++ * bus:      "<MHz> <0|1>", 1: the GPU's way like the bus. "936 0" is stock
++ * crossbar: "<MHz>", 528 is stock. BUS3_PLL's steps follow the bus: 624 is 641
++ *           with 962 MHz
++ */
++static ssize_t ram_store(struct kobject *kobj, struct kobj_attribute *attr,
+ 				const char *buf, size_t count)
+ {
+ 	struct level0 new;
++	unsigned int mhz;
+ 	int ret = -EINVAL;
+ 
++#if INSOMNIAC_RAM_DELAY
++	cancel_delayed_work(&ram_work);
++#endif
+ 	mutex_lock(&ram_lock);
+ 	new = ram;
+-	if (sscanf(buf, "%u %u", &new.bus, &new.gpu_bus) == 2)
+-		ret = ram_set(&new);
++	switch (attr->attr.name[0]) {
++	case 'r':
++		new.mhz = new.phy = RAM_MHZ;
++		new.uV = 0;
++		if (sysfs_streq(buf, "stock") || (sscanf(buf, "%u %u %u",
++				&new.mhz, &new.uV, &new.phy) >= 2 && new.uV))
++			ret = ram_set(&new);
++		break;
++	case 'b':
++		if (sscanf(buf, "%u %u", &new.bus, &new.gpu_bus) == 2)
++			ret = ram_set(&new);
++		break;
++	case 'c':
++		if (kstrtouint(buf, 10, &mhz))
++			break;
++		for (new.xbar = 0; new.xbar < ARRAY_SIZE(xbar_steps); new.xbar++)
++			if (xbar_steps[new.xbar].mhz == mhz) {
++				ret = ram_set(&new);
++				break;
++			}
++		break;
++	}
+ 	mutex_unlock(&ram_lock);
+ 
  	return ret ? ret : count;
  }
  
-+/* 528 is stock. BUS3_PLL's steps follow the bus: 624 is 641 with 962 MHz */
-+static ssize_t crossbar_store(struct kobject *kobj, struct kobj_attribute *attr,
-+				const char *buf, size_t count)
-+{
-+	struct level0 new;
-+	unsigned int mhz;
-+	int ret;
-+
-+	ret = kstrtouint(buf, 10, &mhz);
-+	if (ret)
-+		return ret;
-+
-+	mutex_lock(&ram_lock);
-+	new = ram;
-+	for (new.xbar = 0; new.xbar < ARRAY_SIZE(xbar_steps); new.xbar++)
-+		if (xbar_steps[new.xbar].mhz == mhz)
-+			break;
-+	ret = new.xbar < ARRAY_SIZE(xbar_steps) ? ram_set(&new) : -EINVAL;
-+	mutex_unlock(&ram_lock);
-+
-+	return ret ? ret : count;
-+}
-+
- #if INSOMNIAC_RAM_DELAY
- static void ram_work_fn(struct work_struct *work)
- {
-@@ -817,6 +1025,8 @@ static ssize_t version_show(struct kobject *kobj, struct kobj_attribute *attr,
+-#if INSOMNIAC_RAM_DELAY
+-static void ram_work_fn(struct work_struct *work)
+-{
+-	struct level0 new;
+-
+-	mutex_lock(&ram_lock);
+-	new = ram;
+-	new.mhz = INSOMNIAC_RAM_MHZ;
+-	new.uV = INSOMNIAC_RAM_UV;
+-	ram_set(&new);
+-	mutex_unlock(&ram_lock);
+-}
+-static struct delayed_work ram_work;
+-#endif
+-
+ /************************************************************************
+  *				HeatGuard				*
+  ************************************************************************/
+@@ -779,16 +983,18 @@ static ssize_t version_show(struct kobject *kobj, struct kobj_attribute *attr,
+ 
  static struct kobj_attribute version_attr = __ATTR_RO(version);
  static struct kobj_attribute ram_attr = __ATTR(ram, 0644, ram_show, ram_store);
- static struct kobj_attribute bus_attr = __ATTR(bus, 0644, ram_show, bus_store);
+-static struct kobj_attribute bus_attr = __ATTR(bus, 0644, ram_show, bus_store);
++static struct kobj_attribute bus_attr = __ATTR(bus, 0644, ram_show, ram_store);
 +static struct kobj_attribute crossbar_attr =
-+	__ATTR(crossbar, 0644, ram_show, crossbar_store);
++	__ATTR(crossbar, 0644, ram_show, ram_store);
  static struct kobj_attribute heat_attr = __ATTR(heat, 0644, heat_show, heat_store);
  static struct kobj_attribute heat_limit_attr =
  	__ATTR(heat_limit, 0644, heat_limit_show, heat_limit_store);
-@@ -829,6 +1039,7 @@ static struct attribute *insomniac_attrs[] = {
+ 
+-
+ static struct attribute *insomniac_attrs[] = {
+ 	&version_attr.attr,
  	&ram_attr.attr,
  	&bus_attr.attr,
- 	&gpu_requests_attr.attr,
 +	&crossbar_attr.attr,
  	&heat_attr.attr,
  	&heat_limit_attr.attr,
@@ -507,7 +599,7 @@ index d42645ee..05ea6fb1 100755
  
  void dfs_init(void)
 diff --git a/include/soc/samsung/insomniac8890.h b/include/soc/samsung/insomniac8890.h
-index 51eee2f3..4f702f9a 100644
+index 1b68118b..7a0581af 100644
 --- a/include/soc/samsung/insomniac8890.h
 +++ b/include/soc/samsung/insomniac8890.h
 @@ -11,6 +11,8 @@

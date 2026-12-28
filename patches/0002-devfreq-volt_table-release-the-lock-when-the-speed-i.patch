@@ -1,7 +1,7 @@
 From 25d8b42c3673142a4cb6085bd379c9b758ac242d Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 17:36:56 +0000
-Subject: [PATCH 2/9] devfreq: volt_table: release the lock when the speed is
+Subject: [PATCH 2/8] devfreq: volt_table: release the lock when the speed is
  unknown
 
 Writing a speed that is not in the table returned with df->lock held. The next
