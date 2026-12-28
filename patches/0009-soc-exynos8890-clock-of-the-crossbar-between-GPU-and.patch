@@ -1,4 +1,4 @@
-From cf3efcbdc74d28a344433c7b3de56622c5bc1332 Mon Sep 17 00:00:00 2001
+From 4daba0c76a7718910ac2c5531fb2684dc3588647 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 20:52:05 +0000
 Subject: [PATCH 9/9] soc: exynos8890: clock of the crossbar between GPU and
@@ -21,7 +21,7 @@ The same now happens before the bus runs faster than 936 MHz. BUS3_PLL used to
 change its speed while these INT levels could be running from it.
 
 On a phone, with the RAM at 1794 MHz all the time, 400 and 468 MHz lower the
-reads by 24.1 and 11.3 %. 624 MHz has not run on a phone yet.
+reads by 24.1 and 11.3 %, and 624 MHz raises them by 15.5 %.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01S27ZDSCvo7B7qQYnVFtXJo

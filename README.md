@@ -4,12 +4,12 @@ Patches for [HeroGrace-kernel](https://github.com/boloaimer/HeroGrace-kernel), m
 
 **State, 28 December 2026**
 
-- The same code runs on a real S7 edge: it boots, all GPU steps and voltages read back right, HeatGuard runs. The 624 MHz step of 0009 has only run in an emulator so far.
+- The same code runs on a real S7 edge: it boots, all GPU steps and voltages read back right, HeatGuard runs.
 - **The RAM overclock is real.** At the stock 831.25 mV every step up to 1976 MHz ran a 20 second memory test clean (240 GB or more each), and 2002 MHz gave 24 errors. At 875 mV 2002 is clean too.
 - **What it gives:** the GPU copies 5 to 6 % faster at 1950 and 2002 MHz. 3DMark Slingshot does not notice the RAM: even 1539 MHz costs only 2.5 % in graphics test 1.
 - With 0005 and 0006 the GPU really goes to 806 MHz. Slingshot, 806 against 650: test 1 +9 %, test 2 +19 %.
 - **Open:** in the first 3DMark run at 806 MHz and 750 mV the picture froze for a moment and came back. Probably too little voltage, 806 had never really run before. It runs at 775 mV now. The steps above 806 are not tested under load yet.
-- **Found: what holds the GPU's reads at 16.2 GB/s.** It is the clock of the crossbar between the GPU and the RAM (`ACLK_CCORE_528`), not the RAM. 0009 can change it. Lowering it on the phone with the RAM fixed at 1794 MHz lowered the reads by the same percentage. Running it faster is the next test.
+- **Found: what holds the GPU's reads at 16.2 GB/s.** It is the clock of the crossbar between the GPU and the RAM (`ACLK_CCORE_528`), not the RAM. 0009 can change it. At 624 MHz instead of 528 the reads rise to 18.6 GB/s (+15.5 %) with no wrong data. What 3DMark makes of it is the next test.
 - The public source with these patches compiles completely (GCC 13). In an emulator it writes the same clock registers as the tested phone kernel, in all 144 GPU and about 4100 RAM, INT, bus and crossbar changes that were compared.
 
 | Patch | What it does | Needs |
@@ -121,21 +121,24 @@ Everything the GPU reads goes through the crossbar in the middle of the chip (TR
 | 1352 | 400 | 12.23 GB/s | 30.6 |
 | 1144 | 336 | 10.36 GB/s | 30.8 |
 
-The most it could move is 32 bytes per clock. The proof, with the RAM at 1794 MHz the whole time:
+The most it could move is 32 bytes per clock. The proof, with the RAM at 1794 MHz and 831.25 mV the whole time, and no wrong data:
 
 | Crossbar | Clock | Reads | Write | Copy |
 |---|---|---|---|---|
 | 528 (stock) | | 16.13 GB/s | 16.10 GB/s | 7.37 GB/s |
 | 468 | -11.4 % | -11.3 % | -0.7 % | +1.2 % |
 | 400 | -24.2 % | -24.1 % | -1.7 % | +1.1 % |
+| **624** | **+18.2 %** | **+15.5 %** (18.6 GB/s) | +0.3 % | -3.6 % |
 
-`crossbar` accepts 400, 468, 528 and 624 MHz, and applies to the RAM's top level only. **624 has not run on a phone yet.**
+Copy moves by several percent from run to run, so its numbers here mean "no clear change".
+
+`crossbar` accepts 400, 468, 528 and 624 MHz, and applies to the RAM's top level only. 624 is clean in one short test on one phone. It has not seen a 3D load yet.
 
 Where the clocks come from:
 
 - 528 comes from BUS0_PLL and 400 from BUS1_PLL. Samsung uses both already, at different RAM levels.
 - 468 and 624 come from BUS3_PLL (1872 MHz). `TOP_MUX_SCLK_BUS3_PLL` normally passes only a quarter of it. The driver switches it to the full clock, and the crossbar's own divider makes 624 (1/3) or 468 (1/4).
-- With a bus of 962, 988, 1014 or 1040 MHz the BUS3_PLL is faster, and the 624 step becomes 641, 659, 676 or 693 MHz.
+- With a bus of 962, 988, 1014 or 1040 MHz the BUS3_PLL is faster, and the 624 step becomes 641, 659, 676 or 693 MHz. The RAM steps above 1872 raise the bus, so they do this too (1950: 659 MHz).
 
 **The camera.** The INT levels 650 to 670 (camera, scalers) use the same quarter of BUS3_PLL. So before the driver touches that source, it moves these levels to 528 MHz from BUS0_PLL. That is what Samsung's own next level up uses, and the INT voltage is the same on all chip groups. Then it looks at every mux in the chip that could be using the source, and gives up with "busy" if one does. In the emulator no camera or scaler clock changes its speed at any crossbar setting. A real recording with 624 MHz still has to be tested.
 
