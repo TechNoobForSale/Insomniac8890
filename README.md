@@ -9,7 +9,7 @@ Patches for [HeroGrace-kernel](https://github.com/boloaimer/HeroGrace-kernel), m
 - **What it gives:** the GPU copies 5 to 6 % faster at 1950 and 2002 MHz. 3DMark Slingshot does not notice the RAM: even 1539 MHz costs only 2.5 % in graphics test 1.
 - With 0005 and 0006 the GPU really goes to 806 MHz. Slingshot, 806 against 650: test 1 +9 %, test 2 +19 %.
 - **Open:** in the first 3DMark run at 806 MHz and 750 mV the picture froze for a moment and came back. Probably too little voltage, 806 had never really run before. It runs at 775 mV now. The steps above 806 are not tested under load yet.
-- **Found: what holds the GPU's reads at 16.2 GB/s.** It is the clock of the crossbar between the GPU and the RAM (`ACLK_CCORE_528`), not the RAM. 0009 can change it. At 624 MHz instead of 528 the reads rise to 18.6 GB/s (+15.5 %) with no wrong data. What 3DMark makes of it is the next test.
+- **Found: what holds the GPU's reads at 16.2 GB/s.** It is the clock of the crossbar between the GPU and the RAM (`ACLK_CCORE_528`), not the RAM. 0009 can change it. At 624 MHz instead of 528 the reads rise to 18.6 GB/s (+15.5 %) with no wrong data. 3DMark Slingshot does not notice it: 22.31 and 11.96 fps with the crossbar at 659 and the RAM at 1950 MHz, 22.08 and 11.85 at stock, GPU at 806 both times.
 - The public source with these patches compiles completely (GCC 13). In an emulator it writes the same clock registers as the tested phone kernel, in all 144 GPU and about 4100 RAM, INT, bus and crossbar changes that were compared.
 
 | Patch | What it does | Needs |
