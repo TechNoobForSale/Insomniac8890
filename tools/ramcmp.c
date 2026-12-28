@@ -1,5 +1,5 @@
 // Compares RAM speeds of the Galaxy S7 / S7 Edge (Exynos 8890) with stock.
-//   ramcmp <rounds> <MHz>:<uV>[:<bus MHz>] ...
+//   ramcmp <rounds> <MHz>:<uV>[:<bus MHz>[:<crossbar MHz>]] ...
 //   ramcmp 12 1539:0 1872:875000     1539 and 1716 are Samsung's own levels
 //   ramcmp 12 1794:0:988             stock RAM, faster bus between CPU and RAM
 // Goes through all speeds in every round, with the same memory pages and with
@@ -177,7 +177,7 @@ static int put(const char *p, const char *text)
 	return ok ? 0 : -1;
 }
 #define KNOB "/sys/kernel/insomniac/"
-struct speed { int mhz, uv, bus; };
+struct speed { int mhz, uv, bus, xbar; };
 static int qos;						/* asks for a level */
 static int set(const struct speed *s)
 {
@@ -188,6 +188,15 @@ static int set(const struct speed *s)
 		return -1;
 	if (!own)					/* one of Samsung's levels */
 		return 0;
+	if (access(path(KNOB "crossbar"), F_OK) == 0) {
+		char x[16];
+
+		snprintf(x, sizeof(x), "%d\n", s->xbar);
+		if (put(KNOB "crossbar", x))
+			return -1;
+	} else if (s->xbar != 528) {
+		return -1;
+	}
 	if (s->uv)
 		snprintf(b, sizeof(b), "%d %d\n", s->mhz, s->uv);
 	if (put(KNOB "ram", b))
@@ -199,7 +208,7 @@ static int set(const struct speed *s)
 }
 static void state(char *out, size_t size)
 {
-	char b[512], *p;
+	char b[768], *p, *x;
 	int fd = open(path(KNOB "ram"), O_RDONLY);
 	int r = fd < 0 ? 0 : read(fd, b, sizeof(b) - 1);
 
@@ -209,19 +218,24 @@ static void state(char *out, size_t size)
 	p = strstr(b, "now: ");
 	snprintf(out, size, "%s", p ? p + 5 : "?");
 	out[strcspn(out, "\n")] = 0;
+	x = strstr(b, "crossbar: ");
+	x = x ? strstr(x, "now: ") : 0;
 	p = p ? strstr(p + 5, "now: ") : 0;
 	if (p) {
 		size_t n = strlen(out);
 
 		p[strcspn(p, ",\n")] = 0;
 		snprintf(out + n, size - n, ", bus %s", p + 5);
+		n = strlen(out);
+		if (x)
+			snprintf(out + n, size - n, ", crossbar %.*s", (int)strcspn(x + 5, ","), x + 5);
 	}
 }
 
 static int asmp_was_on;
 static void finish(void)
 {
-	set(&(struct speed){ 1794, 0, 936 });
+	set(&(struct speed){ 1794, 0, 936, 528 });
 	if (asmp_was_on)
 		put(ASMP, "1");
 }
@@ -258,16 +272,17 @@ static int cores(void)					/* lists the usable ones */
 int main(int argc, char **argv)
 {
 	static double v[MAXS][KINDS][MAXR], d[MAXR];
-	static struct speed want[MAXS] = { { 1794, 0, 936 } };
-	static char seen[MAXS][160];
+	static struct speed want[MAXS] = { { 1794, 0, 936, 528 } };
+	static char seen[MAXS][240];
 	int rounds = argc > 1 ? atoi(argv[1]) : 0, ns = 1;
 	uint32_t n = CHN / 64, *perm;
 
 	if (argc < 3 || argc - 1 > MAXS || rounds < 4 || rounds > MAXR)
-		return puts("ramcmp <rounds, 4 to 40> <MHz>:<uV>[:<bus MHz>] [up to 5 speeds]"), 1;
+		return puts("ramcmp <rounds, 4 to 40> <MHz>:<uV>[:<bus MHz>[:<crossbar MHz>]] [up to 5 speeds]"), 1;
 	for (int i = 2; i < argc; i++, ns++) {
 		want[ns].bus = 936;
-		if (sscanf(argv[i], "%d:%d:%d", &want[ns].mhz, &want[ns].uv, &want[ns].bus) < 2)
+		want[ns].xbar = 528;
+		if (sscanf(argv[i], "%d:%d:%d:%d", &want[ns].mhz, &want[ns].uv, &want[ns].bus, &want[ns].xbar) < 2)
 			return printf("not a speed: %s\n", argv[i]), 1;
 	}
 

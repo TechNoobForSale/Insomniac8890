@@ -1,9 +1,11 @@
 // How fast the GPU of the Galaxy S7 / S7 Edge (Exynos 8890) moves data at each
 // RAM speed. The speeds take turns, so heat is the same for all of them.
-//   gpubw <rounds> <MHz>:<uV>:<way>[:<requests>] ...
+//   gpubw <rounds> <MHz>:<uV>:<way>[:<requests>[:<crossbar>[:<bus>]]] ...
 //   gpubw 10 1539:0:0 1950:831250:1 1794:0:0:64    compared with 1794 MHz stock
 // way 1: the GPU's way to the RAM runs like the bus instead of at 800 MHz.
 // requests: how many the GPU may have open at each port, stock 32 (test 6 kernel).
+// crossbar: 400, 468, 528 (stock) or 624 MHz. bus: 936 (stock) to 1040 MHz, a
+// faster one also speeds up crossbar 468 and 624 (test 7 kernel).
 // Below 1794 MHz: one of Samsung's own levels. Everything is stock at the end.
 #define _GNU_SOURCE
 #include <EGL/egl.h>
@@ -90,8 +92,8 @@ static int hold(const char *p, int v)
 }
 
 /************************ speeds ************************/
-struct speed { int mhz, uv, way, req; };
-static int has_req;
+struct speed { int mhz, uv, way, req, xbar, bus; };
+static int has_req, has_xbar;
 static int set(const struct speed *s)
 {
 	char b[32];
@@ -99,6 +101,11 @@ static int set(const struct speed *s)
 	if (has_req) {
 		snprintf(b, sizeof(b), "%d\n", s->req ? s->req : 32);
 		if (put(KNOB "gpu_requests", b))
+			return -1;
+	}
+	if (has_xbar) {
+		snprintf(b, sizeof(b), "%d\n", s->xbar ? s->xbar : 528);
+		if (put(KNOB "crossbar", b))
 			return -1;
 	}
 	if (s->mhz < 1794) {
@@ -110,7 +117,8 @@ static int set(const struct speed *s)
 	snprintf(b, sizeof(b), "%d %d\n", s->mhz, s->uv);
 	if (put(KNOB "ram", s->uv ? b : "stock\n"))
 		return -1;
-	return put(KNOB "bus", s->way ? "936 1\n" : "936 0\n");
+	snprintf(b, sizeof(b), "%d %d\n", s->bus ? s->bus : 936, s->way);
+	return put(KNOB "bus", b);
 }
 static void finish(void)
 {
@@ -124,7 +132,7 @@ static void quit(int sig)
 }
 static void state(char *out, size_t size)
 {
-	char b[512], *p, *q, req[40];
+	char b[768], *p, *q, req[40];
 	int n[3];
 
 	get(KNOB "gpu_requests", req, sizeof(req));
@@ -133,6 +141,10 @@ static void state(char *out, size_t size)
 	q = p ? strstr(p + 5, "\nbus: ") : 0;
 	snprintf(out, size, "%.*s, bus %.*s", p ? (int)strcspn(p + 5, "\n") : 1, p ? p + 5 : "?",
 		 q ? (int)strcspn(q + 6, "\n") : 1, q ? q + 6 : "?");
+	p = strstr(b, "crossbar: ");
+	p = p ? strstr(p, "now: ") : 0;
+	if (p)
+		snprintf(out + strlen(out), size - strlen(out), "\n    crossbar: %.*s", (int)strcspn(p + 5, "\n"), p + 5);
 	/* what the hardware holds at both ports */
 	if (sscanf(req, "%d %d %d", &n[0], &n[1], &n[2]) == 3)
 		snprintf(out + strlen(out), size - strlen(out), "\n    GPU's open requests: %d and %d", n[1], n[2]);
@@ -279,7 +291,7 @@ int main(int argc, char **argv)
 {
 	static double v[MAXS][KINDS][MAXR], d[MAXR];
 	static struct speed want[MAXS] = { { .mhz = 1794 } };
-	static char seen[MAXS][200];
+	static char seen[MAXS][400];
 	static long bad[MAXS];
 	static uint32_t bits[MAXS];
 	static int lo[MAXS], hi[MAXS];
@@ -288,14 +300,19 @@ int main(int argc, char **argv)
 
 	setvbuf(stdout, 0, _IOLBF, 0);
 	if (argc < 3 || argc - 1 > MAXS || rounds < 4 || rounds > MAXR)
-		return puts("gpubw <rounds, 4 to 40> <MHz>:<uV>:<way 0|1>[:<requests>] [up to 7]"), 1;
+		return puts("gpubw <rounds, 4 to 40> <MHz>:<uV>:<way 0|1>[:<requests>[:<crossbar>[:<bus>]]] [up to 7]"), 1;
 	for (int i = 2; i < argc; i++, ns++)
-		if (sscanf(argv[i], "%d:%d:%d:%d", &want[ns].mhz, &want[ns].uv, &want[ns].way, &want[ns].req) < 3)
+		if (sscanf(argv[i], "%d:%d:%d:%d:%d:%d", &want[ns].mhz, &want[ns].uv, &want[ns].way,
+			   &want[ns].req, &want[ns].xbar, &want[ns].bus) < 3)
 			return printf("not a speed: %s\n", argv[i]), 1;
 	has_req = access(path(KNOB "gpu_requests"), W_OK) == 0;
-	for (int i = 1; i < ns; i++)
+	has_xbar = access(path(KNOB "crossbar"), W_OK) == 0;
+	for (int i = 1; i < ns; i++) {
 		if (want[i].req && !has_req)
 			return puts("The open requests need the Insomniac test 6 kernel."), 1;
+		if (want[i].xbar && !has_xbar)
+			return puts("The crossbar needs the Insomniac test 7 kernel."), 1;
+	}
 
 	if (hold("/dev/bus_throughput", 1794000) || set(&want[0]))
 		return puts("This needs root and the Insomniac test 5 kernel."), 1;

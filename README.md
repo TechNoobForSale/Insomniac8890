@@ -4,13 +4,13 @@ Patches for [HeroGrace-kernel](https://github.com/boloaimer/HeroGrace-kernel), m
 
 **State, 28 December 2026**
 
-- The same code runs on a real S7 edge: it boots, all GPU steps and voltages read back right, HeatGuard runs. 0008 has only run in an emulator so far.
+- The same code runs on a real S7 edge: it boots, all GPU steps and voltages read back right, HeatGuard runs. The 624 MHz step of 0009 has only run in an emulator so far.
 - **The RAM overclock is real.** At the stock 831.25 mV every step up to 1976 MHz ran a 20 second memory test clean (240 GB or more each), and 2002 MHz gave 24 errors. At 875 mV 2002 is clean too.
 - **What it gives:** the GPU copies 5 to 6 % faster at 1950 and 2002 MHz. 3DMark Slingshot does not notice the RAM: even 1539 MHz costs only 2.5 % in graphics test 1.
 - With 0005 and 0006 the GPU really goes to 806 MHz. Slingshot, 806 against 650: test 1 +9 %, test 2 +19 %.
 - **Open:** in the first 3DMark run at 806 MHz and 750 mV the picture froze for a moment and came back. Probably too little voltage, 806 had never really run before. It runs at 775 mV now. The steps above 806 are not tested under load yet.
-- **Open:** the GPU's reads stay at 16.2 GB/s at every RAM speed. 0008 is there to find out why.
-- The public source with these patches compiles completely (GCC 13). In an emulator it writes the same clock registers as the tested phone kernel, in all 144 GPU and 924 RAM speed changes that were compared.
+- **Found: what holds the GPU's reads at 16.2 GB/s.** It is the clock of the crossbar between the GPU and the RAM (`ACLK_CCORE_528`), not the RAM. 0009 can change it. Lowering it on the phone with the RAM fixed at 1794 MHz lowered the reads by the same percentage. Running it faster is the next test.
+- The public source with these patches compiles completely (GCC 13). In an emulator it writes the same clock registers as the tested phone kernel, in all 144 GPU and about 4100 RAM, INT, bus and crossbar changes that were compared.
 
 | Patch | What it does | Needs |
 |---|---|---|
@@ -22,6 +22,7 @@ Patches for [HeroGrace-kernel](https://github.com/boloaimer/HeroGrace-kernel), m
 | 0006 | Android can no longer hold the GPU at 650 MHz through `/sys/kernel/gpu/gpu_max_clock` | nothing, one line |
 | 0007 | RAM steps up to 2080 MHz, and a faster bus to the RAM | 0004 |
 | 0008 | How many requests to the RAM the GPU may have open, adjustable | 0004 |
+| 0009 | The clock of the crossbar between GPU and RAM, adjustable. Also keeps the camera's clocks right with a faster bus | 0007 |
 
 ## Apply
 
@@ -89,7 +90,7 @@ How a change works: the RAM goes to 1539 MHz, then PLL, timings, bus ratio and v
 - The timings are calculated from the way Samsung's own rows grow with the speed (`ram_times[]`). The formulas give the stock rows for 1716 and 1794 MHz back bit by bit.
 - The kernel first compares the stock row with the known one, for the S7 edge's RAM (type `0x01052201`). Another RAM type is refused with "unknown RAM table", and the phone stays stock.
 - The bus above the RAM controller must not be slower than half the RAM's speed. It runs at 936 MHz, so above 1872 it rises by itself. Its PLL (BUS3_PLL) is rated up to 2000 MHz, which is 1000 for the bus.
-- With the bus above 936 parts of the camera's clocks get faster too. Don't use the camera then, it is not tested.
+- With 0007 alone, a bus above 936 also makes some camera and scaler clocks faster. 0009 fixes that. Take both or don't use the camera then.
 - The PHY has its own number for the speed. It stays at 1794 on purpose: on the Exynos 9611, changing that number alone froze the tablet.
 - `INSOMNIAC_RAM_DELAY` in `insomniac8890.c` is 0: the RAM changes only by hand. With 60, for example, it applies `INSOMNIAC_RAM_MHZ` and `INSOMNIAC_RAM_UV` 60 seconds after the boot. Don't switch it on before the speed is proven.
 
@@ -105,7 +106,42 @@ This is how fast the GPU moves data, measured on the phone with `tools/gpubw.c`.
 | Write | -1 to -2 % | 15.7 to 16.2 GB/s | 0 to +1 % | 0 % | the GPU's clock, at 650 MHz it is 19 % slower |
 | Read | 0 % | 16.2 GB/s | 0 % | 0 % | neither of them |
 
-Reads also stay the same when the GPU's own way to the RAM runs at 936 or 988 instead of 800 MHz, and lose only 6 % with the GPU at 650. The limit on open requests would explain that, but it is **not proven**: the GPU itself may not be able to open more than 32 per port. The file `gpu_requests` changes the limit while the phone runs, `s7oc.sh traffic` compares 16, 64, 128 and 1024 with the stock 32.
+Reads also stay the same when the GPU's own way to the RAM runs at 936 or 988 instead of 800 MHz, and lose only 6 % with the GPU at 650.
+
+The limit on open requests was the first suspect, and it is **not** the reason. On the phone, 64, 128 and 1024 changed nothing, and 16 made the reads 25 % slower. So 32 is enough, and `gpu_requests` is only useful for tests (`s7oc.sh traffic`).
+
+## 0009: the crossbar
+
+Everything the GPU reads goes through the crossbar in the middle of the chip (TREX_CCORE, clock `ACLK_CCORE_528`). Samsung changes its clock together with the RAM level. That is why the reads looked as if they followed the RAM, but only below 1539 MHz:
+
+| RAM | Crossbar | Reads | Bytes per crossbar clock |
+|---|---|---|---|
+| 1794 | 528 | 16.20 GB/s | 30.7 |
+| 1539 | 528 | 16.20 GB/s | 30.7 |
+| 1352 | 400 | 12.23 GB/s | 30.6 |
+| 1144 | 336 | 10.36 GB/s | 30.8 |
+
+The most it could move is 32 bytes per clock. The proof, with the RAM at 1794 MHz the whole time:
+
+| Crossbar | Clock | Reads | Write | Copy |
+|---|---|---|---|---|
+| 528 (stock) | | 16.13 GB/s | 16.10 GB/s | 7.37 GB/s |
+| 468 | -11.4 % | -11.3 % | -0.7 % | +1.2 % |
+| 400 | -24.2 % | -24.1 % | -1.7 % | +1.1 % |
+
+`crossbar` accepts 400, 468, 528 and 624 MHz, and applies to the RAM's top level only. **624 has not run on a phone yet.**
+
+Where the clocks come from:
+
+- 528 comes from BUS0_PLL and 400 from BUS1_PLL. Samsung uses both already, at different RAM levels.
+- 468 and 624 come from BUS3_PLL (1872 MHz). `TOP_MUX_SCLK_BUS3_PLL` normally passes only a quarter of it. The driver switches it to the full clock, and the crossbar's own divider makes 624 (1/3) or 468 (1/4).
+- With a bus of 962, 988, 1014 or 1040 MHz the BUS3_PLL is faster, and the 624 step becomes 641, 659, 676 or 693 MHz.
+
+**The camera.** The INT levels 650 to 670 (camera, scalers) use the same quarter of BUS3_PLL. So before the driver touches that source, it moves these levels to 528 MHz from BUS0_PLL. That is what Samsung's own next level up uses, and the INT voltage is the same on all chip groups. Then it looks at every mux in the chip that could be using the source, and gives up with "busy" if one does. In the emulator no camera or scaler clock changes its speed at any crossbar setting. A real recording with 624 MHz still has to be tested.
+
+The crossbar has no voltage of its own in the tables. Most likely it runs on the RAM's voltage (MIF), so if 624 MHz makes errors, more RAM voltage is the first thing to try.
+
+The CPU does not use this crossbar for its RAM traffic as far as we can tell. It has its own junction (SCI, `ACLK_CCORE_800`), which is the `bus` file. At 988 MHz the CPU writes 5 % and reads 1.6 % faster.
 
 ## 0004: HeatGuard
 
@@ -120,6 +156,7 @@ Samsung's own steps stay as a second line, at 101 °C and more. The hardware sto
 | `version` | version | |
 | `ram` | speed, voltage and PLL read back | `1820 837500` (MHz, µV) or `stock` |
 | `bus` | like `ram` | `936 1`: bus in MHz (936 to 1040 in steps of 26), and 1 if the GPU's own way should run like it instead of at 800 MHz. Stock is `936 0` |
+| `crossbar` | like `ram`: crossbar speed and source, and who uses the shared source | `400`, `468`, `528` (stock) or `624` |
 | `gpu_requests` | the limit, and what the hardware holds at both ports | 8 to 1024, stock is 32 |
 | `heat` | temperatures, highest values, limits | anything: starts a new measurement |
 | `heat_limit` | limit in °C | 60 to 100 |

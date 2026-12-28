@@ -13,12 +13,19 @@
 #   s7oc.sh compare 1872:860    with your own voltage in mV
 #   s7oc.sh compare 1794+988    with a faster bus between CPU and RAM
 #                           1539 and 1716 are Samsung's own slower speeds
+#   s7oc.sh compare 1794+x400   with the crossbar at 400 MHz (stock 528)
 #   s7oc.sh gpu             the same with the GPU doing the work: 1539, 1950 and
 #                           the GPU's faster way, each against stock
 #   s7oc.sh gpu 1872:850+gpu    your own list, +gpu: with the faster way
 #   s7oc.sh gpu 1950:850+64     +64: with 64 open requests for the GPU
 #   s7oc.sh traffic         16, 64, 128 and 1024 open requests against stock (32)
 #   s7oc.sh traffic 64      sets it and leaves it on until the restart
+#   s7oc.sh crossbar        400 and 468 MHz against stock (528), RAM stays at 1794
+#   s7oc.sh crossbar 624    checks 624 with CPU and GPU, then against stock
+#   s7oc.sh crossbar 624 988    the same with the CPU's bus at 988, that makes
+#                           the crossbar 659 (962: 641, 1014: 676, 1040: 693)
+#   s7oc.sh crossbar 624 keep   checks it and leaves it on until the restart
+#   s7oc.sh gpu 1950:850+x624   +x624: with the crossbar at 624
 #   s7oc.sh bus 936 gpu     the GPU's way to the RAM at 936 instead of 800 MHz
 #   s7oc.sh bus 962         the CPU's way at 962 instead of 936 MHz
 #   s7oc.sh bus 962 gpu     both at 962 (steps: 936 962 988 1014 1040)
@@ -119,6 +126,7 @@ climb() {
 }
 
 all_stock() {
+	[ ! -e $K/crossbar ] || echo 528 > $K/crossbar
 	echo stock > $K/ram
 	[ ! -e $K/bus ] || echo "936 0" > $K/bus
 	[ ! -e $K/gpu_requests ] || echo 32 > $K/gpu_requests
@@ -142,7 +150,9 @@ compare() {
 	[ $# = 0 ] && set -- 1539 1716 1872
 	list=
 	for s in "$@"; do
+		x=; case $s in *+x[0-9]*) x=:${s##*+x}; s=${s%+x*} ;; esac
 		way=; case $s in *+*) way=:${s#*+}; s=${s%+*} ;; esac
+		[ -z "$x" ] || way=${way:-:936}$x
 		mhz=${s%%:*}
 		case $s in *:*) mv=${s#*:} ;; *) mv=$(default_mv $mhz) ;; esac
 		[ -n "$mv" ] || { echo "Speeds: 1539 1716 1794 1820 1846 1872"; exit 1; }
@@ -159,8 +169,10 @@ gpu() {
 	full_speed
 	list=
 	for s in "$@"; do
-		way=0; req=
-		case $s in *+[0-9]*) req=:${s##*+}; s=${s%+*} ;; esac
+		way=0; req=; x=
+		case $s in *+x[0-9]*) x=${s##*+x}; s=${s%+x*}; req=:0:$x
+			case $x in *+*) req=:0:${x%+*}:${x#*+} ;; esac ;; esac
+		case $s in *+[0-9]*) req=:${s##*+}${req#:0}; s=${s%+*} ;; esac
 		case $s in *+gpu) way=1; s=${s%+gpu} ;; esac
 		case $s in 1794) uv=0 ;; *:*) uv=$(to_uv ${s#*:}) ;; *) uv=$(to_uv "$(default_mv $s)") ;; esac
 		[ "$uv" != 000 ] || speeds
@@ -179,8 +191,26 @@ traffic() {
 	say "GPU's open requests: $(cat $K/gpu_requests), stays on until the next restart"
 }
 
+# the GPU does the work, the crossbar carries its data
+crossbar() {
+	[ -e $K/crossbar ] || { echo "This needs the test 7 kernel."; exit 1; }
+	[ -n "$1" ] || { gpu 1794+x400 1794+x468; say "  back at stock"; return; }
+	xb=$1; bus=936; keep=
+	case $xb in 400|468|528|624) ;; *) echo "Steps: 400 468 528 624"; exit 1 ;; esac
+	case $2 in 936|962|988|1014|1040) bus=$2; shift ;; esac
+	[ "$2" = keep ] && keep=1
+	say "trying the crossbar at $xb, bus $bus"
+	gpu 1794+x$xb+$bus
+	grep "wrong data" $D/gpubw.out | grep -qv "wrong data: 0$" && { say "  crossbar $xb, bus $bus: NOT clean, back at stock"; exit 1; }
+	[ "$(grep -c "wrong data: 0$" $D/gpubw.out)" = 2 ] || { say "  the test did not finish, back at stock"; exit 1; }
+	[ -n "$keep" ] || { say "  crossbar $xb, bus $bus: clean, back at stock"; return; }
+	echo "$bus 0" > $K/bus && echo $xb > $K/crossbar || { all_stock; say "  the kernel refused it"; exit 1; }
+	say "  crossbar $xb, bus $bus: clean, stays on until the next restart"
+}
+
 case "$1" in
 "") show ;;
+crossbar) crossbar "$2" "$3" "$4" ;;
 gpu) shift; gpu "$@"; say "  back at stock" ;;
 compare) shift; compare "$@"; say "  back at stock" ;;
 try) try $2 $3; rc=$?; echo stock > $K/ram; say "  back at stock"; exit $rc ;;
@@ -189,6 +219,6 @@ last) tail -n ${2:-12} $LOG ;;
 keep) try $2 $3 || { echo stock > $K/ram; say "  back at stock"; exit 1; }; say "  stays on until the next restart" ;;
 bus) way "$2" "$3" ;;
 traffic) traffic "$2"; [ -n "$2" ] || say "  back at stock" ;;
-stock) all_stock; say "RAM and bus at stock" ;;
-*) sed -n '2,28p' "$0" ;;
+stock) all_stock; say "everything at stock" ;;
+*) sed -n '2,35p' "$0" ;;
 esac

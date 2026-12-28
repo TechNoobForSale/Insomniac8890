@@ -1,7 +1,7 @@
 From 82bba0393bd6e5d11be56dba3ef776bc91056d0a Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 20:23:22 +0000
-Subject: [PATCH 8/8] bts: exynos8890: set how many requests the GPU may have
+Subject: [PATCH 8/9] bts: exynos8890: set how many requests the GPU may have
  open
 
 Samsung's bus traffic shaper lets each of the GPU's two ports have 32 requests

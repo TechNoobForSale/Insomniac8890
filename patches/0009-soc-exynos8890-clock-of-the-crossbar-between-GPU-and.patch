@@ -1,0 +1,539 @@
+From cf3efcbdc74d28a344433c7b3de56622c5bc1332 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 20:52:05 +0000
+Subject: [PATCH 9/9] soc: exynos8890: clock of the crossbar between GPU and
+ RAM
+
+ACLK_CCORE_528 is what limits the GPU's reads: they stay at 16.2 GB/s from
+1539 to 2002 MHz RAM clock, but follow this clock at 1352 MHz (400 MHz) and
+1144 MHz (336 MHz), 30.7 bytes per clock each time.
+
+/sys/kernel/insomniac/crossbar sets it for the RAM's top level: 400, 468, 528
+(stock) or 624 MHz.
+
+468 and 624 MHz come from BUS3_PLL. TOP_MUX_SCLK_BUS3_PLL only passes a quarter
+of it, for five levels of the INT table (camera, scalers). These levels take
+528 MHz from BUS0_PLL before the source changes, like the levels above them and
+with the same voltage. The driver looks at every mux that could use the source
+and refuses the change if one does.
+
+The same now happens before the bus runs faster than 936 MHz. BUS3_PLL used to
+change its speed while these INT levels could be running from it.
+
+On a phone, with the RAM at 1794 MHz all the time, 400 and 468 MHz lower the
+reads by 24.1 and 11.3 %. 624 MHz has not run on a phone yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01S27ZDSCvo7B7qQYnVFtXJo
+---
+ drivers/devfreq/exynos/exynos8890_bus_int.c   |   6 +
+ drivers/devfreq/exynos/exynos8890_bus_mif.c   |   6 +-
+ drivers/soc/samsung/insomniac8890.c           | 277 +++++++++++++++---
+ .../soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c  |   6 +
+ include/soc/samsung/insomniac8890.h           |  10 +
+ 5 files changed, 271 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/devfreq/exynos/exynos8890_bus_int.c b/drivers/devfreq/exynos/exynos8890_bus_int.c
+index 661c0aef..8fa8c4f0 100644
+--- a/drivers/devfreq/exynos/exynos8890_bus_int.c
++++ b/drivers/devfreq/exynos/exynos8890_bus_int.c
+@@ -22,6 +22,7 @@
+ #include <linux/clk.h>
+ 
+ #include <soc/samsung/exynos-devfreq.h>
++#include <soc/samsung/insomniac8890.h>
+ 
+ #include "../../../drivers/soc/samsung/pwrcal/pwrcal.h"
+ #include "../../../drivers/soc/samsung/pwrcal/S5E8890/S5E8890-vclk.h"
+@@ -31,6 +32,11 @@
+ 
+ static struct exynos_devfreq_data *int_data;
+ 
++void insomniac_ram_int(struct insomniac_ram_hw *hw)
++{
++	hw->intd = int_data;
++}
++
+ static int exynos8890_devfreq_int_cmu_dump(struct device *dev,
+ 					struct exynos_devfreq_data *data)
+ {
+diff --git a/drivers/devfreq/exynos/exynos8890_bus_mif.c b/drivers/devfreq/exynos/exynos8890_bus_mif.c
+index 3d69b91d..56f18094 100644
+--- a/drivers/devfreq/exynos/exynos8890_bus_mif.c
++++ b/drivers/devfreq/exynos/exynos8890_bus_mif.c
+@@ -89,17 +89,21 @@ static struct exynos_devfreq_data *mif_data;
+ 
+ extern void insomniac_ram_clocks(struct insomniac_ram_hw *hw);
+ extern void insomniac_ram_timings(struct insomniac_ram_hw *hw);
++extern void insomniac_ram_int(struct insomniac_ram_hw *hw);
+ 
+ int insomniac_ram_hw(struct insomniac_ram_hw *hw)
+ {
+ 	hw->mif = mif_data;
+ 	insomniac_ram_clocks(hw);
+ 	insomniac_ram_timings(hw);
++	insomniac_ram_int(hw);
+ 
+ 	if (!hw->mif || !hw->mif->devfreq || !hw->table || !hw->pscdc ||
+-	    !hw->smc || !hw->phy || !hw->dram)
++	    !hw->smc || !hw->phy || !hw->dram ||
++	    !hw->intd || !hw->intd->devfreq || !hw->int_table)
+ 		return -EAGAIN;
+ 	hw->max_freq = &hw->mif->devfreq->max_freq;
++	hw->int_max_freq = &hw->intd->devfreq->max_freq;
+ 
+ 	return 0;
+ }
+diff --git a/drivers/soc/samsung/insomniac8890.c b/drivers/soc/samsung/insomniac8890.c
+index ddc543e8..9aa588a3 100644
+--- a/drivers/soc/samsung/insomniac8890.c
++++ b/drivers/soc/samsung/insomniac8890.c
+@@ -6,6 +6,7 @@
+  *    level. Its name stays 1794000 everywhere in the kernel.
+  *  - Bus: at that level the way from the CPUs to the RAM can run faster than
+  *    936 MHz, and the GPU's own way at the same speed instead of 800 MHz.
++ *  - Crossbar: the clock of the last junction between the GPU and the RAM
+  *  - Traffic: how many requests the GPU may have open at each of its two ports
+  *    to the RAM. Samsung allows 32.
+  *  - HeatGuard: at the limit (98 C) the CPU and the GPU lose one speed step at
+@@ -43,7 +44,7 @@
+ #include "../../devfreq/governor.h"
+ #include "../../thermal/samsung/exynos_thermal_common.h"
+ 
+-#define INSOMNIAC_VERSION	"0.4"
++#define INSOMNIAC_VERSION	"0.5"
+ 
+ /* what the RAM does by itself after the boot, INSOMNIAC_RAM_DELAY 0: nothing */
+ #ifndef INSOMNIAC_RAM_DELAY
+@@ -84,6 +85,29 @@ static struct workqueue_struct *insomniac_wq;
+ #define GPU_BUS_800		1		/* BUS1_PLL */
+ #define GPU_BUS_LIKE_BUS	4		/* BUS3_PLL / 2 */
+ 
++/*
++ * The crossbar between the GPU and the RAM (ACLK_CCORE_528) carries 32 bytes
++ * per clock and is what limits the GPU's reads. Its source 3 is BUS3_PLL, but
++ * the stock kernel only ever takes a quarter of it there.
++ */
++#define XBAR_BUS3		3
++static const struct xbar_step {
++	u16 mhz;				/* with the stock bus */
++	u8 src;
++	u8 div;					/* minus 1 */
++} xbar_steps[] = {
++	{ 528, 0, 0 },				/* stock */
++	{ 400, 1, 0 },				/* stock with RAM at 1352 MHz */
++	{ 468, XBAR_BUS3, 3 },
++	{ 624, XBAR_BUS3, 2 },
++};
++/* what BUS3_PLL gives to the source: all of it, or a quarter (stock) */
++#define BUS3_ALL		0
++#define BUS3_QUARTER		2
++/* five levels of the INT table use the source too, for two buses and scalers */
++#define INT_SAFE_KHZ		640000		/* the highest level that does not */
++#define INT_USERS		10
++
+ /* 1794 MHz: 26 controller, 5 PHY and 7 mode register words */
+ #define RAM_WORDS		(SMC_WORDS + PHY_WORDS + DRAM_WORDS)
+ static const u32 ram_stock[RAM_WORDS] = {
+@@ -147,6 +171,9 @@ static u32 *bus_rate, *gpu_bus_src;		/* in the row of level 0 */
+ static struct pwrcal_clk *bus_pll, *gpu_bus_mux;
+ static int (*stock_switch_freq)(u32 cur, u32 new, u32 *freq);
+ static unsigned long ram_stock_uV;
++static u32 *xbar_src, *xbar_div;		/* in the row of level 0 */
++static struct pwrcal_clk *xbar_mux, *xbar_divider, *bus3_mux;
++static u32 *int_users[INT_USERS];		/* in the INT table */
+ 
+ static struct level0 {
+ 	unsigned int mhz;
+@@ -154,7 +181,8 @@ static struct level0 {
+ 	unsigned int phy;
+ 	unsigned int bus;
+ 	unsigned int gpu_bus;			/* 0: 800 MHz, 1: like the bus */
+-} ram = { RAM_MHZ, 0, RAM_MHZ, BUS_MHZ, 0 };
++	unsigned int xbar;			/* in xbar_steps */
++} ram = { RAM_MHZ, 0, RAM_MHZ, BUS_MHZ, 0, 0 };
+ static unsigned int bus_now = BUS_MHZ;		/* ram.bus, or what the RAM needs */
+ static bool ram_on;
+ static DEFINE_MUTEX(ram_lock);
+@@ -183,25 +211,69 @@ static int bus_switch_freq(u32 cur, u32 new, u32 *freq)
+ 	return ret;
+ }
+ 
+-/* the last thing that ram_check() does, only once */
+-static int bus_check(void)
++/* the source that this mux has as its number n */
++static struct pwrcal_clk *mux_parent(struct pwrcal_clk *clk, unsigned int n)
+ {
+-	struct dfs_table *table = ram_hw.table;
+-	struct pwrcal_pll *pll;
+-	int i;
++	struct pwrcal_mux *mux = container_of(clk, struct pwrcal_mux, clk);
++
++	return n < mux->num_parents ? mux->parents[n] : NULL;
++}
++
++/* finds everything that takes the crossbar's source 3 */
++static int xbar_check(void)
++{
++	struct dfs_table *table = ram_hw.int_table;
++	unsigned int users = 0;
++	int i, lv;
++	u32 *val;
++
++	bus3_mux = mux_parent(xbar_mux, XBAR_BUS3);
+ 
+ 	for (i = 1; i < table->num_of_members; i++) {
+-		if (!strcmp(table->members[i]->name, "BUS3_PLL")) {
+-			bus_pll = table->members[i];
+-			bus_rate = &table->rate_table[i];
+-		}
+-		if (!strcmp(table->members[i]->name, "TOP_MUX_ACLK_CCORE_G3D_800")) {
+-			gpu_bus_mux = table->members[i];
+-			gpu_bus_src = &table->rate_table[i];
++		if (!is_mux(table->members[i]) ||
++		    mux_parent(table->members[i], XBAR_BUS3) != bus3_mux)
++			continue;
++		for (lv = 0; lv < table->num_of_lv; lv++) {
++			val = &table->rate_table[lv * table->num_of_members + i];
++			if (*val != XBAR_BUS3)
++				continue;
++			if (users == INT_USERS || table->rate_table[lv *
++					table->num_of_members] <= INT_SAFE_KHZ)
++				return -ENODEV;
++			int_users[users++] = val;
+ 		}
+ 	}
+-	if (!bus_pll || !gpu_bus_mux || *bus_rate != BUS_MHZ * 2000 ||
+-	    *gpu_bus_src != GPU_BUS_800)
++
++	return users == INT_USERS ? 0 : -ENODEV;
++}
++
++/* a clock in the RAM's table, and its value for level 0 */
++static u32 *ram_member(const char *name, struct pwrcal_clk **clk)
++{
++	struct dfs_table *table = ram_hw.table;
++	int i;
++
++	for (i = table->num_of_members - 1; i > 0; i--)
++		if (!strcmp(table->members[i]->name, name)) {
++			*clk = table->members[i];
++			return &table->rate_table[i];
++		}
++
++	return NULL;
++}
++
++/* the last thing that ram_check() does, only once */
++static int bus_check(void)
++{
++	struct pwrcal_pll *pll;
++
++	bus_rate = ram_member("BUS3_PLL", &bus_pll);
++	gpu_bus_src = ram_member("TOP_MUX_ACLK_CCORE_G3D_800", &gpu_bus_mux);
++	xbar_src = ram_member("TOP_MUX_ACLK_CCORE_528", &xbar_mux);
++	xbar_div = ram_member("TOP_DIV_ACLK_CCORE_528", &xbar_divider);
++	if (!bus_rate || !gpu_bus_src || !xbar_src || !xbar_div ||
++	    *bus_rate != BUS_MHZ * 2000 || *gpu_bus_src != GPU_BUS_800 ||
++	    *xbar_src || *xbar_div || xbar_check())
+ 		return -ENODEV;
+ 
+ 	/* all rows of the PLL are in use, add one */
+@@ -284,6 +356,89 @@ static void ram_row(u32 *row, unsigned int mhz)
+ 	row[RAM_TREFI_WORD] = DIV_ROUND_UP(5 * mhz - 4, 8) * 2;
+ }
+ 
++/* who runs from BUS3_PLL's source right now? NULL: nobody */
++static const char *bus3_user(void)
++{
++	struct pwrcal_clk *clk;
++	unsigned int i, src;
++
++	for (i = 0; i < ram_hw.num_muxes; i++) {
++		clk = ram_hw.muxes[i];
++		/* only read a mux that could use it, others may have no power */
++		for (src = 0; clk && mux_parent(clk, src); src++)
++			if (mux_parent(clk, src) == bus3_mux &&
++			    pwrcal_mux_get_src(clk) == src)
++				return clk->name;
++	}
++
++	return NULL;
++}
++
++/*
++ * Keeps a bus at or below this speed, so that nothing uses the levels above it
++ * while they change. Always needs an uncap(), also after an error.
++ */
++static int cap(struct exynos_devfreq_data *data, unsigned long *max_freq,
++	       unsigned int khz, unsigned long *before)
++{
++	int ret;
++
++	mutex_lock(&data->devfreq->lock);
++	*before = *max_freq;
++	*max_freq = khz;
++	ret = update_devfreq(data->devfreq);
++	if (!ret && (data->old_idx < 0 ||
++		     data->opp_list[data->old_idx].freq > khz))
++		ret = -EBUSY;
++
++	return ret;
++}
++
++static void uncap(struct exynos_devfreq_data *data, unsigned long *max_freq,
++		  unsigned long before)
++{
++	*max_freq = before;
++	update_devfreq(data->devfreq);
++	mutex_unlock(&data->devfreq->lock);
++}
++
++/*
++ * free: the INT levels that use the source take 528 MHz from BUS0_PLL, like
++ * the levels above them and with the same voltage, instead of 468 MHz.
++ */
++static int int_levels(bool free)
++{
++	unsigned long max;
++	int i, ret;
++
++	ret = cap(ram_hw.intd, ram_hw.int_max_freq, INT_SAFE_KHZ, &max);
++	if (!ret)
++		for (i = 0; i < INT_USERS; i++)
++			*int_users[i] = free ? 0 : XBAR_BUS3;
++	uncap(ram_hw.intd, ram_hw.int_max_freq, max);
++
++	return ret;
++}
++
++/* the RAM must run at another level, there the crossbar has other sources */
++static int bus3_source(unsigned int from, unsigned int to)
++{
++	const char *user = bus3_user();
++	int ret;
++
++	if (user || pwrcal_mux_get_src(bus3_mux) != from)
++		return -EBUSY;
++
++	/* a mux only switches while its sources run */
++	ret = vclk_enable(ram_hw.bus_pll);
++	if (ret)
++		return ret;
++	ret = pwrcal_mux_set_src(bus3_mux, to);
++	vclk_disable(ram_hw.bus_pll);
++
++	return ret;
++}
++
+ /* the RAM must run at another level */
+ static void ram_write(const struct level0 *new)
+ {
+@@ -325,15 +480,28 @@ static void ram_write(const struct level0 *new)
+ 	ram_hw.pscdc[3] = bus;
+ 	ram_hw.pscdc[4] = smc;
+ 	*gpu_bus_src = new->gpu_bus ? GPU_BUS_LIKE_BUS : GPU_BUS_800;
++	*xbar_src = xbar_steps[new->xbar].src;
++	*xbar_div = xbar_steps[new->xbar].div;
+ 
+ 	ram_opp->u_volt = uV;
+ 	ram_hw.mif->opp_list[0].volt = uV;
+ }
+ 
++static bool xbar_from_bus3(const struct level0 *l)
++{
++	return xbar_steps[l->xbar].src == XBAR_BUS3;
++}
++
++/* INT can't use BUS3_PLL while it changes its speed or gives all of it */
++static bool int_must_leave(const struct level0 *l)
++{
++	return l->bus != BUS_MHZ || l->mhz > BUS_MHZ * 2 || xbar_from_bus3(l);
++}
++
+ /* everything belongs to level 0 and changes together, under ram_lock */
+ static int ram_set(const struct level0 *new)
+ {
+-	struct devfreq *df;
++	bool all = xbar_from_bus3(new);
+ 	unsigned long max;
+ 	int ret;
+ 
+@@ -353,25 +521,29 @@ static int ram_set(const struct level0 *new)
+ 	if (ret)
+ 		return ret;
+ 
+-	df = ram_hw.mif->devfreq;
+-	mutex_lock(&df->lock);
+-	max = *ram_hw.max_freq;
+-	*ram_hw.max_freq = RAM_SAFE_KHZ;
+-	ret = update_devfreq(df);
+-	if (!ret && ram_hw.mif->old_idx <= 0)
+-		ret = -EBUSY;
++	if (int_must_leave(new)) {
++		ret = int_levels(true);
++		if (ret)
++			return ret;
++	}
++
++	ret = cap(ram_hw.mif, ram_hw.max_freq, RAM_SAFE_KHZ, &max);
++	if (!ret && all != xbar_from_bus3(&ram))
++		ret = all ? bus3_source(BUS3_QUARTER, BUS3_ALL) :
++			    bus3_source(BUS3_ALL, BUS3_QUARTER);
+ 	if (!ret) {
+ 		if (!ram_on)
+ 			ram_stock_uV = ram_opp->u_volt;
+ 		ram_write(new);
+ 		ram = *new;
+-		ram_on = ram.uV || ram.bus != BUS_MHZ || ram.gpu_bus;
++		ram_on = ram.uV || ram.bus != BUS_MHZ || ram.gpu_bus || ram.xbar;
+ 	}
+-	*ram_hw.max_freq = max;
+-	update_devfreq(df);
+-	mutex_unlock(&df->lock);
+-	pr_info("insomniac: RAM %u MHz %u uV PHY %u bus %u %u: %d\n", new->mhz,
+-		new->uV, new->phy, new->bus, new->gpu_bus, ret);
++	uncap(ram_hw.mif, ram_hw.max_freq, max);
++	if (!int_must_leave(&ram))
++		int_levels(false);
++	pr_info("insomniac: RAM %u %u PHY %u bus %u %u crossbar %u: %d\n",
++		new->mhz, new->uV, new->phy, new->bus, new->gpu_bus,
++		xbar_steps[new->xbar].mhz, ret);
+ 
+ 	return ret;
+ }
+@@ -379,7 +551,10 @@ static int ram_set(const struct level0 *new)
+ static ssize_t ram_show(struct kobject *kobj, struct kobj_attribute *attr,
+ 				char *buf)
+ {
+-	unsigned int pll;
++	unsigned int src[] = { 528, 400, 336, 0, 0 };	/* the crossbar's, MHz */
++	const struct xbar_step *xbar = &xbar_steps[ram.xbar];
++	unsigned int pll, now, div;
++	const char *user;
+ 	ssize_t len;
+ 	int ret;
+ 
+@@ -400,11 +575,21 @@ static ssize_t ram_show(struct kobject *kobj, struct kobj_attribute *attr,
+ 		ram_hw.mif->old_idx, pll / 2000000,
+ 		regulator_get_voltage(ram_hw.mif->vdd));
+ 	pll = (unsigned int)pwrcal_pll_get_rate(bus_pll);
++	src[XBAR_BUS3] = pll / 1000000 >> pwrcal_mux_get_src(bus3_mux);
++	now = pwrcal_mux_get_src(xbar_mux);
++	div = pwrcal_div_get_ratio(xbar_divider);
++	user = bus3_user();
+ 	len += scnprintf(buf + len, PAGE_SIZE - len,
+ 		"bus: %u MHz, GPU's way: %u MHz\n"
+-		"now: %u MHz, GPU's way from source %d\n",
++		"now: %u MHz, GPU's way from source %d\n"
++		"crossbar: %u MHz\n"
++		"now: %u MHz, 1/%u of source %u\n"
++		"source 3: %u MHz, used by %s\n",
+ 		bus_now, ram.gpu_bus ? bus_now : 800, pll / 2000000,
+-		pwrcal_mux_get_src(gpu_bus_mux));
++		pwrcal_mux_get_src(gpu_bus_mux),
++		xbar->src == XBAR_BUS3 ? bus_now * 2 / (xbar->div + 1) : xbar->mhz,
++		src[min_t(unsigned int, now, 4)] / div, div, now,
++		src[XBAR_BUS3], user ? user : "nobody");
+ 	mutex_unlock(&ram_hw.mif->devfreq->lock);
+ 	mutex_unlock(&ram_lock);
+ 
+@@ -446,6 +631,29 @@ static ssize_t bus_store(struct kobject *kobj, struct kobj_attribute *attr,
+ 	return ret ? ret : count;
+ }
+ 
++/* 528 is stock. BUS3_PLL's steps follow the bus: 624 is 641 with 962 MHz */
++static ssize_t crossbar_store(struct kobject *kobj, struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct level0 new;
++	unsigned int mhz;
++	int ret;
++
++	ret = kstrtouint(buf, 10, &mhz);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ram_lock);
++	new = ram;
++	for (new.xbar = 0; new.xbar < ARRAY_SIZE(xbar_steps); new.xbar++)
++		if (xbar_steps[new.xbar].mhz == mhz)
++			break;
++	ret = new.xbar < ARRAY_SIZE(xbar_steps) ? ram_set(&new) : -EINVAL;
++	mutex_unlock(&ram_lock);
++
++	return ret ? ret : count;
++}
++
+ #if INSOMNIAC_RAM_DELAY
+ static void ram_work_fn(struct work_struct *work)
+ {
+@@ -817,6 +1025,8 @@ static ssize_t version_show(struct kobject *kobj, struct kobj_attribute *attr,
+ static struct kobj_attribute version_attr = __ATTR_RO(version);
+ static struct kobj_attribute ram_attr = __ATTR(ram, 0644, ram_show, ram_store);
+ static struct kobj_attribute bus_attr = __ATTR(bus, 0644, ram_show, bus_store);
++static struct kobj_attribute crossbar_attr =
++	__ATTR(crossbar, 0644, ram_show, crossbar_store);
+ static struct kobj_attribute heat_attr = __ATTR(heat, 0644, heat_show, heat_store);
+ static struct kobj_attribute heat_limit_attr =
+ 	__ATTR(heat_limit, 0644, heat_limit_show, heat_limit_store);
+@@ -829,6 +1039,7 @@ static struct attribute *insomniac_attrs[] = {
+ 	&ram_attr.attr,
+ 	&bus_attr.attr,
+ 	&gpu_requests_attr.attr,
++	&crossbar_attr.attr,
+ 	&heat_attr.attr,
+ 	&heat_limit_attr.attr,
+ 	NULL,
+diff --git a/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c
+index d42645ee..05ea6fb1 100755
+--- a/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c
++++ b/drivers/soc/samsung/pwrcal/S5E8890/S5E8890-dfs.c
+@@ -1435,10 +1435,16 @@ void dfs_set_pscdc_information(void)
+ 	}
+ }
+ 
++extern struct pwrcal_clk *mux_type_list[NUM_OF_MUX_TYPE];
++
+ void insomniac_ram_clocks(struct insomniac_ram_hw *hw)
+ {
+ 	hw->table = vclk_dvfs_mif.table;
+ 	hw->pscdc = (u32 *)rate_table_aclk_ccore_800;
++	hw->int_table = vclk_dvfs_int.table;
++	hw->muxes = mux_type_list;
++	hw->num_muxes = NUM_OF_MUX_TYPE;
++	hw->bus_pll = VCLK(p1_bus3_pll);
+ }
+ 
+ void dfs_init(void)
+diff --git a/include/soc/samsung/insomniac8890.h b/include/soc/samsung/insomniac8890.h
+index 51eee2f3..4f702f9a 100644
+--- a/include/soc/samsung/insomniac8890.h
++++ b/include/soc/samsung/insomniac8890.h
+@@ -11,6 +11,8 @@
+ #include <linux/types.h>
+ 
+ struct dfs_table;
++struct pwrcal_clk;
++struct vclk;
+ struct exynos_devfreq_data;
+ struct thermal_sensor_conf;
+ 
+@@ -23,6 +25,14 @@ struct insomniac_ram_hw {
+ 	u32 *smc;				/* S5E8890-drampara.c, 26 words */
+ 	u32 *phy;				/* 5 words */
+ 	u32 *dram;				/* 7 words */
++
++	/* for the crossbar */
++	struct exynos_devfreq_data *intd;	/* exynos8890_bus_int.c */
++	unsigned long *int_max_freq;		/* intd->devfreq->max_freq */
++	struct dfs_table *int_table;		/* S5E8890-dfs.c, vclk_dvfs_int */
++	struct pwrcal_clk **muxes;		/* S5E8890-cmu.c, mux_type_list */
++	unsigned int num_muxes;
++	struct vclk *bus_pll;			/* S5E8890-vclk.c, p1_bus3_pll */
+ };
+ 
+ /* the kernel's side: 0 if every pointer is there */
+-- 
+2.43.0
+
