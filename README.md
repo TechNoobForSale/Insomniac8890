@@ -83,7 +83,7 @@ Samsung's own steps stay as a second line, at 101 °C and more. The hardware sto
 | `heat` | temperatures, highest values, limits | anything: starts a new measurement |
 | `heat_limit` | limit in °C | 60 to 100 |
 
-`tools/s7oc.sh` shows all of it on the phone and tests one RAM speed at a time with `ramcheck` (`aarch64-linux-gnu-gcc -O2 -static -pthread ramcheck.c -o ramcheck`). A clean result is only the first half. On our other phones, only a 3D load like 3DMark Slingshot found the last errors.
+`tools/s7oc.sh` shows all of it on the phone, tests one RAM speed at a time with `ramcheck`, and measures the gain with `ramcmp` (both: `aarch64-linux-gnu-gcc -O2 -static -pthread x.c -o x`). A clean result is only the first half. On our other phones, only a 3D load like 3DMark Slingshot found the last errors.
 
 ## Also seen in this kernel, not patched here
 
