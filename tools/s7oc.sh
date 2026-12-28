@@ -4,7 +4,8 @@
 #   s7oc.sh try 1820        sets the RAM to one speed, checks it, back to stock
 #   s7oc.sh try 1820 850    the same with your own voltage in mV
 #   s7oc.sh keep 1820 [mV]  sets it, checks it and leaves it on until the restart
-#   s7oc.sh compare 1820    how much faster is it? Only after a clean try
+#   s7oc.sh compare 1820    how much faster is it? Only after a clean try.
+#                           1539 and 1716 are Samsung's own slower speeds
 #   s7oc.sh stock           RAM back to stock
 # A speed that is too fast freezes the phone: hold Volume Down + Power about
 # 10 seconds. It starts at stock again. The log file names the last try.
@@ -43,6 +44,7 @@ find_gpu() {
 
 default_mv() {
 	case $1 in
+	1539|1716) echo 0 ;;
 	1794) echo 831.25 ;;
 	1820) echo 837.5 ;;
 	1846) echo 856.25 ;;
@@ -61,6 +63,7 @@ to_uv() {
 try() {
 	mhz=$1; mv=${2:-$(default_mv $1)}
 	[ -n "$mv" ] || { echo "Speeds: 1794 1820 1846 1872"; exit 1; }
+	[ "$mhz" -ge 1794 ] || { echo "Speeds: 1794 1820 1846 1872"; exit 1; }
 	say "trying $mhz MHz at $mv mV"
 	echo "$mhz $(to_uv $mv)" > $K/ram || { say "  the kernel refused it"; exit 1; }
 	$D/ramcheck $SEC > $D/ramcheck.out 2>&1; rc=$?
@@ -71,8 +74,8 @@ try() {
 
 compare() {
 	mhz=$1; mv=${2:-$(default_mv $1)}
-	[ -n "$mv" ] || { echo "Speeds: 1820 1846 1872"; exit 1; }
-	say "comparing 1794 and $mhz MHz at $mv mV"
+	[ -n "$mv" ] || { echo "Speeds: 1539 1716 1820 1846 1872"; exit 1; }
+	say "comparing 1794 and $mhz MHz"
 	$D/ramcmp $mhz $(to_uv $mv) $ROUNDS > $D/ramcmp.out 2>&1
 	echo stock > $K/ram
 	cat $D/ramcmp.out; cat $D/ramcmp.out >> $LOG; sync
@@ -84,5 +87,5 @@ compare) compare $2 $3; say "  back at stock" ;;
 try) try $2 $3; rc=$?; echo stock > $K/ram; say "  back at stock"; exit $rc ;;
 keep) try $2 $3 || { echo stock > $K/ram; say "  back at stock"; exit 1; }; say "  stays on until the next restart" ;;
 stock) echo stock > $K/ram && say "RAM at stock" ;;
-*) sed -n '2,10p' "$0" ;;
+*) sed -n '2,11p' "$0" ;;
 esac
