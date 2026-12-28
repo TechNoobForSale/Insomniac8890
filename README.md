@@ -7,7 +7,8 @@ Patches for [HeroGrace-kernel](https://github.com/boloaimer/HeroGrace-kernel), m
 - The same code runs on a real S7 edge: it boots, all GPU steps and voltages read back right, HeatGuard runs.
 - RAM at 1820, 1846 and 1872 MHz ran a 20 second memory test without an error (264 to 295 GB each) at the voltages below. The GPU steps above 806 are not tested under load yet.
 - At a GPU clock of 650 MHz the faster RAM changes nothing in 3DMark Slingshot: the GPU's own cores are the limit there. Higher GPU clocks are next.
-- 0005 is new. It works in the emulator with the phone's own governor code and has not run on a phone yet.
+- With 0005 on the phone and Android's cap lifted by hand (what 0006 does), the GPU goes to 806 MHz under load. Before, it never left 650.
+- **Open:** in the first 3DMark run at 806 MHz and 750 mV the picture froze for a moment and came back. Probably too little voltage: 806 had never really run before. Being checked.
 - The public source with these patches compiles completely (GCC 13). In an emulator it writes the same clock registers as the tested phone kernel, in all 144 GPU and 528 RAM speed changes that were compared.
 
 | Patch | What it does | Needs |
@@ -17,6 +18,7 @@ Patches for [HeroGrace-kernel](https://github.com/boloaimer/HeroGrace-kernel), m
 | 0003 | GPU steps 858, 910 and 962 MHz | nothing |
 | 0004 | RAM overclock up to 1872 MHz, and HeatGuard at 98 °C | nothing, but the RAM is only useful with 0001 |
 | 0005 | The GPU no longer gets stuck at 650 MHz when `max_clock` is higher | 0003 for the new steps, the rest works without it |
+| 0006 | Android can no longer hold the GPU at 650 MHz through `/sys/kernel/gpu/gpu_max_clock` | nothing, one line |
 
 ## Apply
 
@@ -57,6 +59,12 @@ The boot loader's table (ECT) has 12 GPU levels, but the driver never uses 683, 
 The table's fifth column is the load above which the governor goes one step up. It was 100 for every step from 650 MHz on, and the load never gets above 100. So with `max_clock` at 702 or 806 the GPU stayed at 650. `highspeed_clock` helps only from a low step: the first moment below 98 % load brings the GPU back to 650, for good.
 
 By hand, in `gpu_dvfs_table_default`: on all rows from 650 MHz up, `max_threshold` 100 becomes 98, and `down_staycount` 1 becomes 5, the value 650 already has. While `max_clock` is 650, nothing changes.
+
+## 0006: Android's own cap
+
+The second reason for 650 MHz. Android writes 650 into `/sys/kernel/gpu/gpu_max_clock`, and that lock beats `max_clock`. On the phone `dvfs_max_lock_status` showed `[1:650]` while `max_clock` said 806. You already ignore `dvfs_max_lock` for Game Launcher, this is the newer file for the same lock.
+
+By hand, in `gpu_custom_interface.c`: `return count;` at the start of `set_kernel_sysfs_max_lock_dvfs()`. Heat limits have a lock of their own and still work.
 
 ## 0004: RAM overclock
 
