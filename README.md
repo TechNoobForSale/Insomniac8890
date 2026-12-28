@@ -132,6 +132,16 @@ The most it could move is 32 bytes per clock. The proof, with the RAM at 1794 MH
 
 Copy moves by several percent from run to run, so its numbers here mean "no clear change".
 
+Together with the RAM overclock, against stock, again without wrong data:
+
+| Crossbar | RAM | Reads | Copy |
+|---|---|---|---|
+| 624 | 1794, 831.25 mV | +15.3 % | +2.3 % |
+| 624 | 1872, 850 mV | +15.6 % | +5.8 % |
+| 659 | 1950, 875 mV | +16.2 % (18.7 GB/s) | +7.5 % |
+
+So above 624 MHz the reads meet the next limit. It is not the RAM. It fits the GPU's own clock: 23 bytes per GPU clock, at 806 and at 650 MHz. Not proven yet, 858 MHz would show it.
+
 `crossbar` accepts 400, 468, 528 and 624 MHz, and applies to the RAM's top level only. 624 is clean in one short test on one phone. It has not seen a 3D load yet.
 
 Where the clocks come from:
